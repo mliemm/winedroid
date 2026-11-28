@@ -108,6 +108,13 @@ impl DexProgram {
                     depth,
                 )
                 .map(Some),
+            // cite: frameworks-base ContentResolver.java#insert
+            (
+                CONTENT_RESOLVER,
+                "insert",
+                "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;",
+                [_, uri, values],
+            ) => self.content_resolver_insert(uri, values, depth).map(Some),
             _ => Ok(None),
         }
     }
@@ -148,6 +155,65 @@ impl DexProgram {
             Err(exception) => return Ok(DexExecutionResult::Throw(exception)),
         };
         self.content_provider_query(&provider, uri, query_arguments, depth)
+    }
+
+    // cite: frameworks-base ContentResolver.java#insert, acquireUnstableProvider
+    fn content_resolver_insert(
+        &self,
+        uri: &DexValue,
+        values: &DexValue,
+        depth: usize,
+    ) -> Result<DexExecutionResult> {
+        if is_null(uri) {
+            return Ok(DexExecutionResult::Throw(
+                self.allocate_generated_exception(DexGeneratedException {
+                    class_descriptor: "Ljava/lang/NullPointerException;".to_owned(),
+                    detail_message: Some("uri".to_owned()),
+                }),
+            ));
+        }
+        let (Some(scheme), Some(authority)) = (
+            self.uri_value_component(uri, "scheme"),
+            self.uri_value_component(uri, "authority"),
+        ) else {
+            return Err(WinedroidError::new(format!(
+                "ContentResolver.insert requires a string backed Uri\nuri: {uri}"
+            )));
+        };
+        let DexValue::String(authority) = authority else {
+            return Ok(DexExecutionResult::Value(DexValue::Null));
+        };
+        if scheme != DexValue::String(std::rc::Rc::from(SCHEME_CONTENT)) {
+            return Ok(DexExecutionResult::Value(DexValue::Null));
+        }
+        let provider = match self.acquire_content_provider(&authority, depth)? {
+            Ok(Some(provider)) => provider,
+            Ok(None) => return Ok(DexExecutionResult::Value(DexValue::Null)),
+            Err(exception) => return Ok(DexExecutionResult::Throw(exception)),
+        };
+        let Some(class_descriptor) = value_class_descriptor(&provider).map(str::to_owned) else {
+            return Ok(DexExecutionResult::Value(DexValue::Null));
+        };
+        for parameters in [
+            &[URI, "Landroid/content/ContentValues;"][..],
+            &[URI, "Landroid/content/ContentValues;", BUNDLE][..],
+        ] {
+            let mut method = guest_hook_method(&class_descriptor, "insert", URI, parameters);
+            method.class_descriptor = class_descriptor.clone();
+            let Some(resolved) =
+                self.resolve_exact_method_in_class_hierarchy(&class_descriptor, &method)?
+            else {
+                continue;
+            };
+            let mut arguments = vec![provider.clone(), uri.clone(), values.clone()];
+            if parameters.len() == 3 {
+                arguments.push(DexValue::Null);
+            }
+
+            return self.execute_method(None, &resolved, Some(&arguments), depth + 1);
+        }
+
+        Ok(DexExecutionResult::Value(DexValue::Null))
     }
 
     // cite: frameworks-base ContentProvider.java#query

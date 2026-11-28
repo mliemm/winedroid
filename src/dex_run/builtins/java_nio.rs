@@ -37,6 +37,16 @@ impl DexProgram {
         if class == "Ljava/nio/charset/Charset;" {
             return self.charset_builtin(method, invocation);
         }
+        if matches!(class, FILE_CHANNEL | "Lsun/nio/ch/FileChannelImpl;")
+            && method.name == "close"
+            && method.proto.descriptor_is("()V")
+        {
+            // cite: libcore FileChannelImpl.java#close
+            let invocation = invocation?;
+            self.close_file_channel(invocation.arguments.first()?);
+
+            return Some(DexExecutionResult::Void);
+        }
         if class == FILE_LOCK {
             let invocation = invocation?;
             return match (method.name.as_str(), method.proto.descriptor().as_str()) {

@@ -699,6 +699,18 @@ impl DexProgram {
 
         if method.matches_builtin_signature(
             "Ljava/util/concurrent/CountDownLatch;",
+            "getCount",
+            "()J",
+        ) {
+            // cite: libcore CountDownLatch.java#getCount, getState
+            let invocation = invocation?;
+            let count = self.atomic_integer_get(invocation)?;
+
+            return Some(DexExecutionResult::Value(DexValue::Long(i64::from(count))));
+        }
+
+        if method.matches_builtin_signature(
+            "Ljava/util/concurrent/CountDownLatch;",
             "countDown",
             "()V",
         ) {

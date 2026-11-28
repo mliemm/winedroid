@@ -1162,3 +1162,41 @@ fn libcore_json_object_remove_returns_the_previous_value() {
         Some(DexExecutionResult::Value(DexValue::Null))
     );
 }
+
+// cite: libcore JSONObject.java#put
+#[test]
+fn libcore_json_object_put_double_boxes_and_serializes() {
+    let program = DexProgram::new(Vec::new());
+    let put = builtin_method(
+        "Lorg/json/JSONObject;",
+        "put",
+        "Lorg/json/JSONObject;",
+        &["Ljava/lang/String;", "D"],
+    );
+    let to_string = builtin_method(
+        "Lorg/json/JSONObject;",
+        "toString",
+        "Ljava/lang/String;",
+        &[],
+    );
+    let object = program.allocate_object("Lorg/json/JSONObject;".to_owned());
+    let bits = 1.5f64.to_bits() as i64;
+    assert_eq!(
+        program.invoke_builtin_method(
+            &put,
+            Some(&test_invocation(vec![
+                object.clone(),
+                DexValue::String(std::rc::Rc::from("ratio")),
+                DexValue::Long(bits),
+                DexValue::Long(bits)
+            ]))
+        ),
+        Some(DexExecutionResult::Value(object.clone()))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&to_string, Some(&test_invocation(vec![object]))),
+        Some(DexExecutionResult::Value(DexValue::String(
+            std::rc::Rc::from("{\"ratio\":1.5}")
+        )))
+    );
+}

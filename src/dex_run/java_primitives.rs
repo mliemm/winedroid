@@ -1242,6 +1242,10 @@ pub(in crate::dex_run) fn double_is_nan(invocation: &DexInvocation) -> Option<i3
     Some(i32::from(single_double_argument(invocation)?.is_nan()))
 }
 
+pub(in crate::dex_run) fn double_is_infinite(invocation: &DexInvocation) -> Option<i32> {
+    Some(i32::from(single_double_argument(invocation)?.is_infinite()))
+}
+
 pub(in crate::dex_run) fn double_to_raw_long_bits(invocation: &DexInvocation) -> Option<i64> {
     if invocation.arguments.len() != 2 {
         return None;

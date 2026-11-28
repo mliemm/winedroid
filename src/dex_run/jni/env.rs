@@ -247,6 +247,7 @@ fn env_table() -> &'static [usize; 233] {
             (17, "ExceptionClear", exception_clear),
             (21, "NewGlobalRef", new_global_ref),
             (22, "DeleteGlobalRef", delete_global_ref),
+            (10, "GetSuperclass", get_superclass),
             (23, "DeleteLocalRef", delete_local_ref),
             (62, "CallVoidMethodV", call_void_method_v),
             (33, "GetMethodID", get_method_id),
@@ -287,6 +288,7 @@ fn env_table() -> &'static [usize; 233] {
             (215, "RegisterNatives", register_natives),
             (219, "GetJavaVM", get_java_vm),
             (228, "ExceptionCheck", exception_check),
+            (232, "GetObjectRefType", get_object_ref_type),
         ];
         for &(slot, name, handler) in handlers {
             table[slot] = register_handler(&format!("JNIEnv.{name}"), handler);
@@ -310,6 +312,38 @@ fn bounded_name(address: usize) -> Result<String> {
     }
     String::from_utf8(bytes.to_vec())
         .map_err(|error| WinedroidError::with_source("unsupported JNI name encoding", error))
+}
+
+fn get_object_ref_type(context: &mut CallContext) {
+    // cite: art jni_internal.cc#GetObjectRefType
+    with_env(context, |frame, context| {
+        let handle = context.arg_ptr(1);
+        let kind = if handle == 0 {
+            0
+        } else if frame.refs.borrow().contains_key(&handle) {
+            1
+        } else if frame.program.jni.globals.borrow().contains_key(&handle) {
+            2
+        } else {
+            0
+        };
+        context.ret_i32(kind);
+        Ok(())
+    });
+}
+
+fn get_superclass(context: &mut CallContext) {
+    // cite: art jni_internal.cc#GetSuperclass
+    with_env(context, |frame, context| {
+        let descriptor = frame.class(context.arg_ptr(1))?;
+        let superclass = frame.program.superclass_descriptor(&descriptor);
+        context.ret_ptr(
+            superclass
+                .map(|superclass| frame.class_reference(&superclass))
+                .unwrap_or(0),
+        );
+        Ok(())
+    });
 }
 
 fn find_class(context: &mut CallContext) {

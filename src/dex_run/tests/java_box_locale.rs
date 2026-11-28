@@ -1394,3 +1394,30 @@ fn libcore_boolean_value_of_string_is_true_only_for_true_ignoring_case() {
     );
     assert_eq!(value_of(DexValue::Null), boxed(false));
 }
+
+// cite: libcore Double.java#isInfinite
+#[test]
+fn builtin_double_is_infinite_reads_wide_bits() {
+    let program = DexProgram::new(Vec::new());
+    let method = DexMethodId {
+        class_descriptor: "Ljava/lang/Double;".to_owned(),
+        name: "isInfinite".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "ZD".to_owned(),
+            return_type: "Z".to_owned(),
+            parameters: vec!["D".to_owned()],
+        },
+    };
+    let value = f64::INFINITY.to_bits() as i64;
+
+    assert_eq!(
+        program.invoke_builtin_method(
+            &method,
+            Some(&test_invocation(vec![
+                DexValue::Long(value),
+                DexValue::Long(value)
+            ]))
+        ),
+        Some(DexExecutionResult::Int(1))
+    );
+}

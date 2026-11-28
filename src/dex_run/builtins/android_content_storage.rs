@@ -39,6 +39,18 @@ impl DexProgram {
             && method.name == "put"
             && method
                 .proto
+                .descriptor_is("(Ljava/lang/String;Ljava/lang/Integer;)V")
+        {
+            let invocation = invocation?;
+            self.write_content_values_integer(invocation)?;
+
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Landroid/content/ContentValues;"
+            && method.name == "put"
+            && method
+                .proto
                 .descriptor_is("(Ljava/lang/String;Ljava/lang/Long;)V")
         {
             let invocation = invocation?;
@@ -668,6 +680,8 @@ impl DexProgram {
                 method.proto.descriptor().as_str(),
                 "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;"
                     | "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)Landroid/content/Intent;"
+                    | "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;)Landroid/content/Intent;"
+                    | "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;I)Landroid/content/Intent;"
             )
         {
             // cite: frameworks-base ContextImpl.java#registerReceiverInternal

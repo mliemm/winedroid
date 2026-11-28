@@ -887,6 +887,36 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
+        // cite: libcore Closeable.java#close
+        if method.class_descriptor == "Ljava/io/Closeable;"
+            && method.name == "close"
+            && method.proto.descriptor_is("()V")
+        {
+            let invocation = invocation?;
+            let receiver = invocation.arguments.first()?;
+            let Some(descriptor) = value_class_descriptor(receiver).map(str::to_owned) else {
+                return None;
+            };
+            let mut current = Some(descriptor);
+            while let Some(class_descriptor) = current {
+                if class_descriptor != "Ljava/io/Closeable;" {
+                    let candidate = DexMethodId {
+                        class_descriptor: class_descriptor.clone(),
+                        name: "close".to_owned(),
+                        proto: crate::dex::DexProto {
+                            shorty: "V".to_owned(),
+                            return_type: "V".to_owned(),
+                            parameters: Vec::new(),
+                        },
+                    };
+                    if let Some(result) = self.invoke_builtin_method(&candidate, Some(invocation)) {
+                        return Some(result);
+                    }
+                }
+                current = self.superclass_descriptor(&class_descriptor);
+            }
+        }
+
         if method.class_descriptor == "Ljava/io/StringWriter;"
             && method.name == "<init>"
             && matches!(method.proto.descriptor().as_str(), "()V" | "(I)V")

@@ -107,6 +107,66 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
+        // cite: libcore Throwable.java#printStackTrace
+        if method.class_descriptor == "Ljava/lang/Throwable;"
+            && method.name == "printStackTrace"
+            && method.proto.descriptor_is("(Ljava/io/PrintWriter;)V")
+        {
+            let invocation = invocation?;
+            let [throwable, writer] = invocation.arguments.as_slice() else {
+                return None;
+            };
+            if !dex_value_is_object_like(writer) {
+                return None;
+            }
+            let text = self.throwable_stack_trace_text(throwable)?;
+            let out = self
+                .read_stored_instance_field(
+                    writer,
+                    &DexFieldId {
+                        class_descriptor: "Ljava/io/PrintWriter;".to_owned(),
+                        type_descriptor: "Ljava/io/Writer;".to_owned(),
+                        name: "out".to_owned(),
+                    },
+                )
+                .unwrap_or(DexValue::Null);
+            if !dex_value_is_object_like(&out) {
+                return Some(DexExecutionResult::Void);
+            }
+            let Some(descriptor) = value_class_descriptor(&out).map(str::to_owned) else {
+                return Some(DexExecutionResult::Void);
+            };
+            let write = DexMethodId {
+                class_descriptor: descriptor.clone(),
+                name: "write".to_owned(),
+                proto: crate::dex::DexProto {
+                    shorty: "VL".to_owned(),
+                    return_type: "V".to_owned(),
+                    parameters: vec!["Ljava/lang/String;".to_owned()],
+                },
+            };
+            let write_invocation = DexInvocation {
+                arguments: smallvec::smallvec![
+                    out.clone(),
+                    DexValue::String(std::rc::Rc::from(text))
+                ],
+                ..invocation.clone()
+            };
+            if let Some(resolved) = self
+                .resolve_exact_method_in_class_hierarchy(&descriptor, &write)
+                .ok()?
+            {
+                return self
+                    .execute_method(None, &resolved, Some(&write_invocation.arguments), 1)
+                    .ok();
+            }
+            if let Some(result) = self.invoke_builtin_method(&write, Some(&write_invocation)) {
+                return Some(result);
+            }
+
+            return Some(DexExecutionResult::Void);
+        }
+
         if method.class_descriptor == "Ljava/lang/Throwable;"
             && method.name == "initCause"
             && method
@@ -1450,6 +1510,16 @@ impl DexProgram {
         }
 
         if method.class_descriptor == "Ljava/lang/Double;"
+            && method.name == "isInfinite"
+            && method.proto.descriptor_is("(D)Z")
+        {
+            let invocation = invocation?;
+            let value = double_is_infinite(invocation)?;
+
+            return Some(DexExecutionResult::Int(value));
+        }
+
+        if method.class_descriptor == "Ljava/lang/Double;"
             && method.name == "isNaN"
             && method.proto.descriptor_is("(D)Z")
         {
@@ -1901,6 +1971,21 @@ impl DexProgram {
             && method.proto.descriptor_is("()Z")
         {
             return Some(DexExecutionResult::Int(0));
+        }
+
+        if method.class_descriptor == "Ljava/lang/Thread;"
+            && method.name == "isAlive"
+            && method.proto.descriptor_is("()Z")
+        {
+            let invocation = invocation?;
+            let thread = invocation.arguments.first()?;
+            if !dex_value_is_object_like(thread) {
+                return None;
+            }
+
+            return Some(DexExecutionResult::Int(i32::from(
+                self.thread_is_alive(thread),
+            )));
         }
 
         if method.class_descriptor == "Ljava/lang/Thread;"
@@ -2621,6 +2706,59 @@ impl DexProgram {
                 self.read_stored_instance_field(observable, &changed_field)
                     == Some(DexValue::Int(1)),
             ))),
+            ("notifyObservers", "()V" | "(Ljava/lang/Object;)V", arguments) => {
+                // cite: libcore Observable.java#notifyObservers
+                let changed = self.read_stored_instance_field(observable, &changed_field)
+                    == Some(DexValue::Int(1));
+                if !changed {
+                    return Some(DexExecutionResult::Void);
+                }
+                self.write_stored_instance_field(observable, &changed_field, DexValue::Int(0));
+                let argument = arguments.first().cloned().unwrap_or(DexValue::Null);
+                for observer in observers {
+                    let Some(descriptor) = value_class_descriptor(&observer).map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let update = DexMethodId {
+                        class_descriptor: descriptor.clone(),
+                        name: "update".to_owned(),
+                        proto: crate::dex::DexProto {
+                            shorty: "VLL".to_owned(),
+                            return_type: "V".to_owned(),
+                            parameters: vec![
+                                "Ljava/util/Observable;".to_owned(),
+                                "Ljava/lang/Object;".to_owned(),
+                            ],
+                        },
+                    };
+                    let Some(resolved) = self
+                        .resolve_exact_method_in_class_hierarchy(&descriptor, &update)
+                        .ok()?
+                    else {
+                        return None;
+                    };
+                    match self
+                        .execute_method(
+                            None,
+                            &resolved,
+                            Some(&[observer.clone(), observable.clone(), argument.clone()]),
+                            1,
+                        )
+                        .ok()?
+                    {
+                        DexExecutionResult::Void => {}
+                        DexExecutionResult::Throw(exception) => {
+                            return Some(DexExecutionResult::Throw(exception));
+                        }
+                        DexExecutionResult::Int(_)
+                        | DexExecutionResult::Value(_)
+                        | DexExecutionResult::Parked(_) => return None,
+                    }
+                }
+
+                Some(DexExecutionResult::Void)
+            }
             _ => None,
         }
     }

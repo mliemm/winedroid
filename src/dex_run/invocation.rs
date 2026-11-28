@@ -20,9 +20,12 @@ impl DexRunInvocationHandler<'_> {
         ) && method.name == "take"
             && method.proto.descriptor_is("()Ljava/lang/Object;")
         {
-            if let Some(result) = self.program.blocking_queue_take(&invocation, self.depth)? {
-                return Ok(invocation_result_from_execution(result));
-            }
+            return Ok(
+                match self.program.blocking_queue_take(&invocation, self.depth)? {
+                    Some(result) => invocation_result_from_execution(result),
+                    None => DexInvocationResult::Parked(DexParkedExecution::empty()),
+                },
+            );
         }
         let records_menu_inflate = is_menu_inflater_inflate_method(&method);
         if records_menu_inflate {

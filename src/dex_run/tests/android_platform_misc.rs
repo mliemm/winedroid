@@ -2459,3 +2459,55 @@ fn builtin_debug_thread_cpu_time_is_non_negative() {
         Some(DexExecutionResult::Value(DexValue::Long(value))) if value >= 0
     ));
 }
+
+// cite: frameworks-base ActivityManager.java#RunningAppProcessInfo
+#[test]
+fn builtin_running_app_process_info_constructor_returns_void() {
+    let program = DexProgram::new(Vec::new());
+    let method = DexMethodId {
+        class_descriptor: "Landroid/app/ActivityManager$RunningAppProcessInfo;".to_owned(),
+        name: "<init>".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "V".to_owned(),
+            return_type: "V".to_owned(),
+            parameters: Vec::new(),
+        },
+    };
+
+    assert_eq!(
+        program.invoke_builtin_method(&method, None),
+        Some(DexExecutionResult::Void)
+    );
+}
+
+// cite: frameworks-base ActivityManager.java#getMyMemoryState
+#[test]
+fn builtin_activity_manager_get_my_memory_state_fills_process_info() {
+    let program = DexProgram::new(Vec::new());
+    let method = DexMethodId {
+        class_descriptor: "Landroid/app/ActivityManager;".to_owned(),
+        name: "getMyMemoryState".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "VL".to_owned(),
+            return_type: "V".to_owned(),
+            parameters: vec!["Landroid/app/ActivityManager$RunningAppProcessInfo;".to_owned()],
+        },
+    };
+    let info =
+        program.allocate_object("Landroid/app/ActivityManager$RunningAppProcessInfo;".to_owned());
+    assert_eq!(
+        program.invoke_builtin_method(&method, Some(&test_invocation(vec![info.clone()]))),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        program.read_stored_instance_field(
+            &info,
+            &DexFieldId {
+                class_descriptor: "Landroid/app/ActivityManager$RunningAppProcessInfo;".to_owned(),
+                type_descriptor: "I".to_owned(),
+                name: "importance".to_owned(),
+            }
+        ),
+        Some(DexValue::Int(100))
+    );
+}

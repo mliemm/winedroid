@@ -4839,3 +4839,29 @@ fn libcore_string_writer_write_char_array_range_appends_text() {
         )))
     );
 }
+
+// cite: libcore Closeable.java#close
+#[test]
+fn builtin_closeable_close_dispatches_to_concrete_reader_close() {
+    let program = DexProgram::new(Vec::new());
+    let method = java_io_method("Ljava/io/Closeable;", "close", "V", &[]);
+    let reader = program.allocate_object("Ljava/io/StringReader;".to_owned());
+    let constructor = java_io_method(
+        "Ljava/io/StringReader;",
+        "<init>",
+        "V",
+        &["Ljava/lang/String;"],
+    );
+    program.invoke_builtin_method(
+        &constructor,
+        Some(&test_invocation(vec![
+            reader.clone(),
+            DexValue::String(std::rc::Rc::from("text")),
+        ])),
+    );
+
+    assert_eq!(
+        program.invoke_builtin_method(&method, Some(&test_invocation(vec![reader]))),
+        Some(DexExecutionResult::Void)
+    );
+}

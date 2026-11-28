@@ -116,6 +116,37 @@ impl DexProgram {
             )));
         }
 
+        // cite: libcore String.java#valueOf
+        if method.class_descriptor == "Ljava/lang/String;"
+            && method.name == "valueOf"
+            && method.proto.descriptor_is("([C)Ljava/lang/String;")
+        {
+            let invocation = invocation?;
+            let array = invocation.arguments.first()?;
+            let length = self.array_length(array)?;
+            let value = self.char_array_string(array, DexValue::Int(0), DexValue::Int(length))?;
+
+            return Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from(value),
+            )));
+        }
+
+        if method.class_descriptor == "Ljava/lang/String;"
+            && method.name == "valueOf"
+            && method.proto.descriptor_is("([CII)Ljava/lang/String;")
+        {
+            let invocation = invocation?;
+            let value = self.char_array_string(
+                invocation.arguments.first()?,
+                invocation.arguments.get(1)?.clone(),
+                invocation.arguments.get(2)?.clone(),
+            )?;
+
+            return Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from(value),
+            )));
+        }
+
         if method.class_descriptor == "Ljava/lang/String;"
             && method.name == "valueOf"
             && method.proto.descriptor_is("(C)Ljava/lang/String;")

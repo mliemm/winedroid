@@ -102,6 +102,21 @@ impl DexProgram {
             return Some(DexExecutionResult::Int(value));
         }
 
+        if matches!(
+            method.class_descriptor.as_str(),
+            "Ljava/util/List;"
+                | "Ljava/util/ArrayList;"
+                | "Ljava/util/LinkedList;"
+                | "Ljava/util/concurrent/CopyOnWriteArrayList;"
+        ) && method.name == "addAll"
+            && method.proto.descriptor_is("(ILjava/util/Collection;)Z")
+        {
+            let invocation = invocation?;
+            let value = self.add_all_array_list_values_at(invocation, 1).ok()?;
+
+            return Some(DexExecutionResult::Int(value));
+        }
+
         if is_supported_set_class(&method.class_descriptor)
             && method.name == "addAll"
             && method.proto.descriptor_is("(Ljava/util/Collection;)Z")

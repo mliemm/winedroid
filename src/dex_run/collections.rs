@@ -3368,6 +3368,36 @@ impl DexProgram {
         Some(())
     }
 
+    pub(super) fn write_content_values_integer(&self, invocation: &DexInvocation) -> Option<()> {
+        if invocation.arguments.len() != 3 {
+            return None;
+        }
+
+        let values_key = map_identity_key(&invocation.arguments[0]);
+        let DexValue::String(entry_key) = &invocation.arguments[1] else {
+            return None;
+        };
+        let value = match &invocation.arguments[2] {
+            DexValue::Reference(reference) => {
+                DexValue::Int(i32::try_from(boxed_integer_reference_value(reference)?).ok()?)
+            }
+            DexValue::Null => DexValue::Null,
+            DexValue::Uninitialized
+            | DexValue::Int(_)
+            | DexValue::Long(_)
+            | DexValue::Float(_)
+            | DexValue::String(_)
+            | DexValue::Object(_) => return None,
+        };
+
+        self.runtime
+            .borrow_mut()
+            .content_values_entries
+            .insert((values_key, entry_key.clone().to_string()), value);
+
+        Some(())
+    }
+
     pub(super) fn write_content_values_long(&self, invocation: &DexInvocation) -> Option<()> {
         if invocation.arguments.len() != 3 {
             return None;
@@ -5371,7 +5401,8 @@ impl DexProgram {
             .first()
             .ok_or_else(|| WinedroidError::new("BlockingQueue.take requires a receiver"))?;
         let queue_key = map_identity_key(queue);
-        for _ in 0..8 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
             let head = {
                 let mut runtime = self.runtime.borrow_mut();
                 let values = runtime.list_entries.entry(queue_key.clone()).or_default();
@@ -5380,14 +5411,16 @@ impl DexProgram {
             if let Some(head) = head {
                 return Ok(Some(DexExecutionResult::Value(head)));
             }
-            if self.run_pending_guest_threads(depth)? == 0 {
+            if self.run_pending_guest_threads(depth)? > 0 {
+                continue;
+            }
+            if std::time::Instant::now() >= deadline {
                 break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
 
-        Err(WinedroidError::new(format!(
-            "BlockingQueue.take would block forever: no runnable guest thread\nqueue: {queue}"
-        )))
+        Ok(None)
     }
 
     // cite: libcore Collection.java#removeIf

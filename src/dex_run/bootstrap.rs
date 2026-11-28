@@ -146,6 +146,7 @@ pub(super) fn bootstrap_new_instance_kind(
             | "Ljava/util/concurrent/atomic/AtomicBoolean;"
             | "Ljava/util/concurrent/atomic/AtomicInteger;"
             | "Ljava/util/concurrent/atomic/AtomicReference;"
+            | "Landroid/net/wifi/WifiInfo;"
             | "Landroid/graphics/Rect;"
             | "Landroid/graphics/RectF;"
             | "Landroid/graphics/Matrix;"

@@ -1046,6 +1046,23 @@ impl DexProgram {
         class_descriptor: &str,
         method_name: &str,
     ) -> Option<String> {
+        self.reflect_method_return_descriptor_inner(class_descriptor, method_name, &mut Vec::new())
+    }
+
+    fn reflect_method_return_descriptor_inner(
+        &self,
+        class_descriptor: &str,
+        method_name: &str,
+        visited: &mut Vec<String>,
+    ) -> Option<String> {
+        if visited
+            .iter()
+            .any(|descriptor| descriptor == class_descriptor)
+        {
+            return None;
+        }
+        visited.push(class_descriptor.to_owned());
+
         if let Some(loaded_class) = self.load_class(class_descriptor) {
             for encoded_method in loaded_class
                 .class_def
@@ -1061,6 +1078,26 @@ impl DexProgram {
                 if method.name == method_name {
                     return Some(method.proto.return_type.clone());
                 }
+            }
+        }
+
+        for interface_descriptor in self.class_interface_descriptors(class_descriptor) {
+            if let Some(return_descriptor) = self.reflect_method_return_descriptor_inner(
+                &interface_descriptor,
+                method_name,
+                visited,
+            ) {
+                return Some(return_descriptor);
+            }
+        }
+
+        if let Some(superclass_descriptor) = self.superclass_descriptor(class_descriptor) {
+            if let Some(return_descriptor) = self.reflect_method_return_descriptor_inner(
+                &superclass_descriptor,
+                method_name,
+                visited,
+            ) {
+                return Some(return_descriptor);
             }
         }
 

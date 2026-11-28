@@ -4070,7 +4070,7 @@ fn blocking_queue_take_pops_available_items_and_refuses_to_deadlock() {
     let program = DexProgram::new(Vec::new());
     let queue = program.allocate_object("Ljava/util/concurrent/LinkedBlockingQueue;".to_owned());
     let invocation = test_invocation(vec![queue.clone()]);
-    assert!(program.blocking_queue_take(&invocation, 0).is_err());
+    assert_eq!(program.blocking_queue_take(&invocation, 0).unwrap(), None);
 
     program
         .runtime
@@ -4084,5 +4084,87 @@ fn blocking_queue_take_pops_available_items_and_refuses_to_deadlock() {
         Some(DexExecutionResult::Value(DexValue::String(
             std::rc::Rc::from("task")
         )))
+    );
+}
+
+// cite: libcore ConcurrentLinkedQueue.java#ConcurrentLinkedQueue
+#[test]
+fn builtin_concurrent_linked_queue_copies_collection_contents() {
+    let program = DexProgram::new(Vec::new());
+    let singleton = builtin_method(
+        "Ljava/util/Collections;",
+        "singletonList",
+        "Ljava/util/List;",
+        &["Ljava/lang/Object;"],
+    );
+    let constructor = builtin_method(
+        "Ljava/util/concurrent/ConcurrentLinkedQueue;",
+        "<init>",
+        "V",
+        &["Ljava/util/Collection;"],
+    );
+    let size = builtin_method(
+        "Ljava/util/concurrent/ConcurrentLinkedQueue;",
+        "size",
+        "I",
+        &[],
+    );
+    let Some(DexExecutionResult::Value(source)) =
+        program.invoke_builtin_method(&singleton, Some(&test_invocation(vec![DexValue::Int(7)])))
+    else {
+        panic!("singletonList should return a list");
+    };
+    let queue = program.allocate_object("Ljava/util/concurrent/ConcurrentLinkedQueue;".to_owned());
+    assert_eq!(
+        program.invoke_builtin_method(
+            &constructor,
+            Some(&test_invocation(vec![queue.clone(), source]))
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&size, Some(&test_invocation(vec![queue]))),
+        Some(DexExecutionResult::Int(1))
+    );
+}
+
+// cite: libcore List.java#addAll
+#[test]
+fn builtin_list_add_all_at_index_inserts_values() {
+    let program = DexProgram::new(Vec::new());
+    let list = program.allocate_object("Ljava/util/ArrayList;".to_owned());
+    let source = program.allocate_object("Ljava/util/ArrayList;".to_owned());
+    let add = builtin_method("Ljava/util/ArrayList;", "add", "Z", &["Ljava/lang/Object;"]);
+    let add_all_at = builtin_method(
+        "Ljava/util/ArrayList;",
+        "addAll",
+        "Z",
+        &["I", "Ljava/util/Collection;"],
+    );
+    let get = builtin_method("Ljava/util/ArrayList;", "get", "Ljava/lang/Object;", &["I"]);
+    for value in [2, 3] {
+        program.invoke_builtin_method(
+            &add,
+            Some(&test_invocation(vec![list.clone(), DexValue::Int(value)])),
+        );
+        program.invoke_builtin_method(
+            &add,
+            Some(&test_invocation(vec![source.clone(), DexValue::Int(value)])),
+        );
+    }
+    assert_eq!(
+        program.invoke_builtin_method(
+            &add_all_at,
+            Some(&test_invocation(vec![
+                list.clone(),
+                DexValue::Int(1),
+                source
+            ]))
+        ),
+        Some(DexExecutionResult::Int(1))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&get, Some(&test_invocation(vec![list, DexValue::Int(1)]))),
+        Some(DexExecutionResult::Value(DexValue::Int(2)))
     );
 }

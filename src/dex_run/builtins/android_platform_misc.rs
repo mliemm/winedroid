@@ -42,6 +42,157 @@ impl DexProgram {
             )));
         }
 
+        // cite: frameworks-base TelephonyManager.java#registerTelephonyCallback, unregisterTelephonyCallback
+        if method.class_descriptor == "Landroid/telephony/TelephonyManager;"
+            && method.name == "registerTelephonyCallback"
+            && method.proto.descriptor_is(
+                "(Ljava/util/concurrent/Executor;Landroid/telephony/TelephonyCallback;)V",
+            )
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Landroid/telephony/TelephonyManager;"
+            && method.name == "unregisterTelephonyCallback"
+            && method
+                .proto
+                .descriptor_is("(Landroid/telephony/TelephonyCallback;)V")
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Landroid/net/NetworkRequest$Builder;"
+            && method.name == "<init>"
+            && method.proto.descriptor_is("()V")
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Landroid/net/NetworkRequest$Builder;"
+            && matches!(
+                method.name.as_str(),
+                "addTransportType" | "removeTransportType" | "addCapability" | "removeCapability"
+            )
+            && method
+                .proto
+                .descriptor_is("(I)Landroid/net/NetworkRequest$Builder;")
+        {
+            let invocation = invocation?;
+
+            return Some(DexExecutionResult::Value(
+                invocation.arguments.first()?.clone(),
+            ));
+        }
+
+        if method.class_descriptor == "Landroid/net/NetworkRequest$Builder;"
+            && method.name == "setNetworkSpecifier"
+            && method
+                .proto
+                .descriptor_is("(Ljava/lang/String;)Landroid/net/NetworkRequest$Builder;")
+        {
+            let invocation = invocation?;
+
+            return Some(DexExecutionResult::Value(
+                invocation.arguments.first()?.clone(),
+            ));
+        }
+
+        if method.class_descriptor == "Landroid/net/NetworkRequest$Builder;"
+            && method.name == "build"
+            && method.proto.descriptor_is("()Landroid/net/NetworkRequest;")
+        {
+            return Some(DexExecutionResult::Value(
+                self.allocate_object("Landroid/net/NetworkRequest;".to_owned()),
+            ));
+        }
+
+        if method.class_descriptor == "Landroid/net/ConnectivityManager$NetworkCallback;"
+            && method.name == "<init>"
+            && method.proto.descriptor_is("()V")
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Landroid/net/ConnectivityManager;"
+            && matches!(
+                method.name.as_str(),
+                "registerNetworkCallback" | "unregisterNetworkCallback"
+            )
+            && matches!(
+                method.proto.descriptor().as_str(),
+                "(Landroid/net/NetworkRequest;Landroid/net/ConnectivityManager$NetworkCallback;)V"
+                    | "(Landroid/net/NetworkCallback;)V"
+            )
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Landroid/net/wifi/WifiInfo;"
+            && method.name == "<init>"
+            && method.proto.descriptor_is("()V")
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        // cite: frameworks-base TelephonyCallback.java#TelephonyCallback
+        if method.class_descriptor == "Landroid/telephony/TelephonyCallback;"
+            && method.name == "<init>"
+            && method.proto.descriptor_is("()V")
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        // cite: frameworks-base ActivityManager.java#RunningAppProcessInfo
+        if method.class_descriptor == "Landroid/app/ActivityManager$RunningAppProcessInfo;"
+            && method.name == "<init>"
+            && method.proto.descriptor_is("()V")
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        // cite: frameworks-base ActivityManager.java#getMyMemoryState, RunningAppProcessInfo
+        if method.class_descriptor == "Landroid/app/ActivityManager;"
+            && method.name == "getMyMemoryState"
+            && method
+                .proto
+                .descriptor_is("(Landroid/app/ActivityManager$RunningAppProcessInfo;)V")
+        {
+            let invocation = invocation?;
+            let info = invocation.arguments.first()?;
+            if !dex_value_is_object_like(info) {
+                return None;
+            }
+            let process_name = self.package_name.as_deref().unwrap_or("winedroid");
+            let fields = [
+                ("pid", "I", DexValue::Int(BOOTSTRAP_PROCESS_ID)),
+                ("uid", "I", DexValue::Int(BOOTSTRAP_PROCESS_UID)),
+                (
+                    "processName",
+                    "Ljava/lang/String;",
+                    DexValue::String(std::rc::Rc::from(process_name)),
+                ),
+                ("importance", "I", DexValue::Int(100)),
+                ("lru", "I", DexValue::Int(0)),
+                ("lastTrimLevel", "I", DexValue::Int(0)),
+            ];
+            for (name, type_descriptor, value) in fields {
+                if !self.write_stored_instance_field(
+                    info,
+                    &DexFieldId {
+                        class_descriptor: "Landroid/app/ActivityManager$RunningAppProcessInfo;"
+                            .to_owned(),
+                        type_descriptor: type_descriptor.to_owned(),
+                        name: name.to_owned(),
+                    },
+                    value,
+                ) {
+                    return None;
+                }
+            }
+
+            return Some(DexExecutionResult::Void);
+        }
+
         // cite: frameworks-base Debug.java#threadCpuTimeNanos
         if method.class_descriptor == "Landroid/os/Debug;"
             && method.name == "threadCpuTimeNanos"
@@ -1514,6 +1665,31 @@ impl DexProgram {
         {
             // cite: frameworks-base Binder.java#getCallingUid
             return Some(DexExecutionResult::Int(BOOTSTRAP_PROCESS_UID));
+        }
+
+        if method.class_descriptor == "Landroid/os/Binder;"
+            && method.name == "getCallingPid"
+            && method.proto.descriptor_is("()I")
+        {
+            // cite: frameworks-base Binder.java#getCallingPid
+            return Some(DexExecutionResult::Int(BOOTSTRAP_PROCESS_ID));
+        }
+
+        // cite: frameworks-base Binder.java#clearCallingIdentity, restoreCallingIdentity
+        if method.class_descriptor == "Landroid/os/Binder;"
+            && method.name == "clearCallingIdentity"
+            && method.proto.descriptor_is("()J")
+        {
+            let token = self.runtime.borrow().boot_wall_clock_millis;
+
+            return Some(DexExecutionResult::Value(DexValue::Long(token)));
+        }
+
+        if method.class_descriptor == "Landroid/os/Binder;"
+            && method.name == "restoreCallingIdentity"
+            && method.proto.descriptor_is("(J)V")
+        {
+            return Some(DexExecutionResult::Void);
         }
 
         if method.class_descriptor == "Landroid/os/Process;"

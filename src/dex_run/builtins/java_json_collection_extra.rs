@@ -159,6 +159,35 @@ impl DexProgram {
             return Some(DexExecutionResult::Value(object));
         }
 
+        // cite: libcore JSONObject.java#put
+        if method.class_descriptor == "Lorg/json/JSONObject;"
+            && method.name == "put"
+            && method
+                .proto
+                .descriptor_is("(Ljava/lang/String;D)Lorg/json/JSONObject;")
+        {
+            let invocation = invocation?;
+            let [object, key, DexValue::Long(bits), DexValue::Long(high_bits)] =
+                invocation.arguments.as_slice()
+            else {
+                return None;
+            };
+            if bits != high_bits {
+                return None;
+            }
+            let boxed = DexValue::Reference(std::rc::Rc::from(format!(
+                "Ljava/lang/Double;:{:016x}",
+                *bits as u64
+            )));
+            let write = DexInvocation {
+                arguments: smallvec::smallvec![object.clone(), key.clone(), boxed],
+                ..invocation.clone()
+            };
+            let written = self.write_json_object_value(&write)?;
+
+            return Some(DexExecutionResult::Value(written));
+        }
+
         if method.class_descriptor == "Lorg/json/JSONObject;"
             && method.name == "put"
             && method.proto.descriptor()
@@ -535,6 +564,31 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
+        // cite: libcore CopyOnWriteArrayList.java#CopyOnWriteArrayList
+        if method.class_descriptor == "Ljava/util/concurrent/CopyOnWriteArrayList;"
+            && method.name == "<init>"
+            && method.proto.descriptor_is("([Ljava/lang/Object;)V")
+        {
+            let invocation = invocation?;
+            let [list, array] = invocation.arguments.as_slice() else {
+                return None;
+            };
+            self.initialize_empty_list(invocation)?;
+            let values = self
+                .runtime
+                .borrow()
+                .array_entries
+                .get(&map_identity_key(array))
+                .cloned()
+                .unwrap_or_default();
+            self.runtime
+                .borrow_mut()
+                .list_entries
+                .insert(map_identity_key(list), values);
+
+            return Some(DexExecutionResult::Void);
+        }
+
         if method.class_descriptor == "Ljava/util/concurrent/ConcurrentLinkedQueue;"
             && method.name == "<init>"
             && method.proto.descriptor_is("()V")
@@ -598,6 +652,21 @@ impl DexProgram {
             && method.proto.descriptor_is("()V")
         {
             self.initialize_empty_list(invocation?)?;
+            return Some(DexExecutionResult::Void);
+        }
+
+        if matches!(
+            method.class_descriptor.as_str(),
+            "Ljava/util/concurrent/ConcurrentLinkedQueue;"
+                | "Ljava/util/concurrent/LinkedBlockingQueue;"
+                | "Ljava/util/concurrent/ArrayDeque;"
+                | "Ljava/util/concurrent/LinkedTransferQueue;"
+        ) && method.name == "<init>"
+            && method.proto.descriptor_is("(Ljava/util/Collection;)V")
+        {
+            let invocation = invocation?;
+            self.initialize_array_list_from_collection(invocation)?;
+
             return Some(DexExecutionResult::Void);
         }
 
