@@ -1320,6 +1320,50 @@ fn builtin_string_writer_buffers_writes_and_appends() {
     );
 }
 
+// cite: libcore Reader.java#read
+#[test]
+fn libcore_reader_read_array_delegates_to_string_reader() {
+    let program = DexProgram::new(Vec::new());
+    let reader = program.allocate_object("Ljava/io/StringReader;".to_owned());
+    let constructor = builtin_method(
+        "Ljava/io/StringReader;",
+        "<init>",
+        "V",
+        &["Ljava/lang/String;"],
+    );
+    assert_eq!(
+        program.invoke_builtin_method(
+            &constructor,
+            Some(&test_invocation(vec![
+                reader.clone(),
+                DexValue::String("abc".into())
+            ]))
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    let buffer = program.allocate_array("[C".to_owned(), 2).unwrap();
+    let read = |buffer| {
+        program
+            .reader_read_array(&test_invocation(vec![reader.clone(), buffer]), 0)
+            .unwrap()
+    };
+    assert_eq!(read(buffer.clone()), Some(DexExecutionResult::Int(2)));
+    assert_eq!(
+        program.read_array_value(&buffer, 0),
+        Some(DexValue::Int('a' as i32))
+    );
+    assert_eq!(
+        program.read_array_value(&buffer, 1),
+        Some(DexValue::Int('b' as i32))
+    );
+    assert_eq!(read(buffer.clone()), Some(DexExecutionResult::Int(1)));
+    assert_eq!(read(buffer), Some(DexExecutionResult::Int(-1)));
+    assert!(matches!(
+        read(DexValue::Null),
+        Some(DexExecutionResult::Throw(_))
+    ));
+}
+
 #[test]
 fn builtin_string_reader_reads_utf16_units_into_char_arrays() {
     let program = DexProgram::new(Vec::new());
@@ -4691,5 +4735,107 @@ fn libcore_file_list_files_applies_filename_and_file_filters() {
             "a.txt+c.txt/2;===;b.log/1;a.txt+b.log+c.txt/3;null;no 5"
         ))),
         "OpenJDK runs ListFilesContract.run to this string"
+    );
+}
+
+// cite: libcore Reader.java#read
+#[test]
+fn libcore_reader_read_array_reads_from_an_input_stream_reader() {
+    let program = DexProgram::new(Vec::new());
+    let stream_init = java_io_method("Ljava/io/ByteArrayInputStream;", "<init>", "V", &["[B"]);
+    let reader_init = java_io_method(
+        "Ljava/io/InputStreamReader;",
+        "<init>",
+        "V",
+        &["Ljava/io/InputStream;"],
+    );
+    let read_array = java_io_method("Ljava/io/Reader;", "read", "I", &["[C", "I", "I"]);
+    let bytes = program.allocate_filled_array(
+        "[B".to_owned(),
+        b"hello"
+            .iter()
+            .map(|byte| DexValue::Int(i32::from(*byte)))
+            .collect(),
+    );
+    let stream = program.allocate_object("Ljava/io/ByteArrayInputStream;".to_owned());
+    assert_eq!(
+        program.invoke_builtin_method(
+            &stream_init,
+            Some(&test_invocation(vec![stream.clone(), bytes]))
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    let reader = program.allocate_object("Ljava/io/InputStreamReader;".to_owned());
+    assert_eq!(
+        program.invoke_builtin_method(
+            &reader_init,
+            Some(&test_invocation(vec![reader.clone(), stream]))
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    let buffer = program
+        .allocate_array("[C".to_owned(), 5)
+        .expect("char buffer");
+
+    assert_eq!(
+        program.invoke_builtin_method(
+            &read_array,
+            Some(&test_invocation(vec![
+                reader,
+                buffer.clone(),
+                DexValue::Int(0),
+                DexValue::Int(5)
+            ]))
+        ),
+        Some(DexExecutionResult::Int(5))
+    );
+    let text: String = (0..5)
+        .filter_map(|index| match program.read_array_value(&buffer, index) {
+            Some(DexValue::Int(unit)) => u16::try_from(unit).ok(),
+            _ => None,
+        })
+        .map(|unit| char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'))
+        .collect();
+    assert_eq!(text, "hello");
+}
+
+// cite: libcore StringWriter.java#write
+#[test]
+fn libcore_string_writer_write_char_array_range_appends_text() {
+    let program = DexProgram::new(Vec::new());
+    let constructor = java_io_method("Ljava/io/StringWriter;", "<init>", "V", &[]);
+    let write = java_io_method("Ljava/io/StringWriter;", "write", "V", &["[C", "I", "I"]);
+    let to_string = java_io_method(
+        "Ljava/io/StringWriter;",
+        "toString",
+        "Ljava/lang/String;",
+        &[],
+    );
+    let writer = program.allocate_object("Ljava/io/StringWriter;".to_owned());
+    assert_eq!(
+        program.invoke_builtin_method(&constructor, Some(&test_invocation(vec![writer.clone()]))),
+        Some(DexExecutionResult::Void)
+    );
+    let buffer = program.allocate_filled_array(
+        "[C".to_owned(),
+        "hello".chars().map(|c| DexValue::Int(c as i32)).collect(),
+    );
+    assert_eq!(
+        program.invoke_builtin_method(
+            &write,
+            Some(&test_invocation(vec![
+                writer.clone(),
+                buffer,
+                DexValue::Int(1),
+                DexValue::Int(3)
+            ]))
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&to_string, Some(&test_invocation(vec![writer]))),
+        Some(DexExecutionResult::Value(DexValue::String(
+            std::rc::Rc::from("ell")
+        )))
     );
 }

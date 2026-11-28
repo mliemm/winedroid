@@ -4344,6 +4344,26 @@ impl DexProgram {
         )
     }
 
+    // cite: libcore JSONObject.java#remove
+    pub(super) fn json_object_remove(&self, invocation: &DexInvocation) -> Option<DexValue> {
+        if invocation.arguments.len() != 2 {
+            return None;
+        }
+
+        let object_key = map_identity_key(&invocation.arguments[0]);
+        let DexValue::String(entry_key) = &invocation.arguments[1] else {
+            return None;
+        };
+
+        Some(
+            self.runtime
+                .borrow_mut()
+                .json_entries
+                .remove(&(object_key, entry_key.clone().to_string()))
+                .unwrap_or(DexValue::Null),
+        )
+    }
+
     pub(super) fn json_object_has(&self, invocation: &DexInvocation) -> Option<i32> {
         if invocation.arguments.len() != 2 {
             return None;
@@ -5338,6 +5358,36 @@ impl DexProgram {
             .insert(map_identity_key(&list), vec![value]);
 
         Some(list)
+    }
+
+    // cite: libcore BlockingQueue.java#take
+    pub(super) fn blocking_queue_take(
+        &self,
+        invocation: &DexInvocation,
+        depth: usize,
+    ) -> Result<Option<DexExecutionResult>> {
+        let queue = invocation
+            .arguments
+            .first()
+            .ok_or_else(|| WinedroidError::new("BlockingQueue.take requires a receiver"))?;
+        let queue_key = map_identity_key(queue);
+        for _ in 0..8 {
+            let head = {
+                let mut runtime = self.runtime.borrow_mut();
+                let values = runtime.list_entries.entry(queue_key.clone()).or_default();
+                (!values.is_empty()).then(|| values.remove(0))
+            };
+            if let Some(head) = head {
+                return Ok(Some(DexExecutionResult::Value(head)));
+            }
+            if self.run_pending_guest_threads(depth)? == 0 {
+                break;
+            }
+        }
+
+        Err(WinedroidError::new(format!(
+            "BlockingQueue.take would block forever: no runnable guest thread\nqueue: {queue}"
+        )))
     }
 
     // cite: libcore Collection.java#removeIf

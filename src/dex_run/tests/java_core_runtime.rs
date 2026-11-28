@@ -5181,3 +5181,53 @@ fn builtin_thread_inherits_the_creating_threads_group_and_ignores_priority_after
         Some(DexExecutionResult::Int(5))
     );
 }
+
+// cite: libcore Thread.java#setUncaughtExceptionHandler, getUncaughtExceptionHandler
+#[test]
+fn libcore_thread_uncaught_exception_handler_round_trips_per_thread() {
+    let program = DexProgram::new(Vec::new());
+    let set = DexMethodId {
+        class_descriptor: "Ljava/lang/Thread;".to_owned(),
+        name: "setUncaughtExceptionHandler".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "VL".to_owned(),
+            return_type: "V".to_owned(),
+            parameters: vec!["Ljava/lang/Thread$UncaughtExceptionHandler;".to_owned()],
+        },
+    };
+    let get = DexMethodId {
+        class_descriptor: "Ljava/lang/Thread;".to_owned(),
+        name: "getUncaughtExceptionHandler".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "L".to_owned(),
+            return_type: "Ljava/lang/Thread$UncaughtExceptionHandler;".to_owned(),
+            parameters: Vec::new(),
+        },
+    };
+    let thread = program.allocate_object("Ljava/lang/Thread;".to_owned());
+    let handler = program.allocate_object("Lcom/example/Handler;".to_owned());
+    assert_eq!(
+        program.invoke_builtin_method(
+            &set,
+            Some(&test_invocation(vec![thread.clone(), handler.clone()]))
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&get, Some(&test_invocation(vec![thread.clone()]))),
+        Some(DexExecutionResult::Value(handler))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(
+            &set,
+            Some(&test_invocation(vec![thread.clone(), DexValue::Null]))
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&get, Some(&test_invocation(vec![thread]))),
+        Some(DexExecutionResult::Value(DexValue::Reference(
+            std::rc::Rc::from("Ljava/lang/Thread$UncaughtExceptionHandler;:bootstrap")
+        )))
+    );
+}

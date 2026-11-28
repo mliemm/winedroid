@@ -9,10 +9,10 @@ use crate::native::bridge::{register_handler, register_missing, CallContext};
 use crate::native::guest_call::GuestResult;
 use crate::native::va_list::GuestVaList;
 
-const JNI_OK: i32 = 0;
-const JNI_ERR: i32 = -1;
-const JNI_EDETACHED: i32 = -2;
-const JNI_EVERSION: i32 = -3;
+pub(super) const JNI_OK: i32 = 0;
+pub(super) const JNI_ERR: i32 = -1;
+pub(super) const JNI_EDETACHED: i32 = -2;
+pub(super) const JNI_EVERSION: i32 = -3;
 const JNI_VERSION_1_6: i32 = 0x10006;
 const MAX_NATIVE_METHODS: usize = 4096;
 const MAX_NAME_BYTES: usize = 4096;
@@ -33,8 +33,8 @@ impl Drop for FrameScope {
 }
 
 pub(super) struct Frame<'a> {
-    program: &'a DexProgram,
-    depth: usize,
+    pub(super) program: &'a DexProgram,
+    pub(super) depth: usize,
     refs: RefCell<HashMap<usize, DexValue>>,
     bindings: RefCell<HashMap<NativeMethod, usize>>,
     exception: RefCell<Option<DexValue>>,
@@ -51,10 +51,38 @@ impl<'a> Frame<'a> {
         }
     }
 
+    pub(super) fn resume(
+        program: &'a DexProgram,
+        depth: usize,
+        refs: HashMap<usize, DexValue>,
+        exception: Option<DexValue>,
+    ) -> Self {
+        Self {
+            program,
+            depth,
+            refs: RefCell::new(refs),
+            bindings: RefCell::new(HashMap::new()),
+            exception: RefCell::new(exception),
+        }
+    }
+
+    pub(super) fn suspend(self) -> (HashMap<usize, DexValue>, Option<DexValue>) {
+        (self.refs.into_inner(), self.exception.into_inner())
+    }
+
     pub(super) fn call(&self, call: CallBuilder) -> Result<GuestResult> {
         let previous = ACTIVE_FRAME.with(|active| active.replace((self as *const Self).cast()));
         let _scope = FrameScope(previous);
-        call.invoke()
+        match self.program.attached_hand() {
+            Some(hand) => super::attach::call_native(self, &hand, call),
+            None => call.invoke(),
+        }
+    }
+
+    pub(super) fn env_pointer(&self) -> usize {
+        self.program
+            .attached_hand()
+            .map_or_else(env_pointer, |hand| hand.env())
     }
 
     pub(super) fn take_bindings(&self) -> HashMap<NativeMethod, usize> {
@@ -125,6 +153,8 @@ impl<'a> Frame<'a> {
         let field = id
             .checked_sub(1)
             .and_then(|index| self.program.jni.field_ids.borrow().get(index).cloned())
+            .filter(|(_, is_static)| *is_static)
+            .map(|(field, _)| field)
             .ok_or_else(|| WinedroidError::new("unknown JNI static field ID"))?;
         let actual = match field.type_descriptor.as_bytes().first() {
             Some(b'[') => Some(b'L'),
@@ -166,13 +196,34 @@ fn with_env(
     }
     let address = ACTIVE_FRAME.with(Cell::get);
     if address.is_null() {
-        context.fail("no active JNI frame for current thread");
+        let mut operation = Some(operation);
+        let outcome = super::attach::call(&mut |frame| match operation.take() {
+            Some(operation) => operation(frame, context),
+            None => Err(WinedroidError::new("JNI call ran twice")),
+        });
+        match outcome {
+            None => context.fail("no active JNI frame for current thread"),
+            Some(Err(error)) => context.fail(format!("{}: {error}", context.symbol())),
+            Some(Ok(())) => {}
+        }
         return;
     }
     let frame = unsafe { &*address.cast::<Frame<'_>>() };
     if let Err(error) = operation(frame, context) {
         context.fail(format!("{}: {error}", context.symbol()));
     }
+}
+
+pub(super) fn frame_is_active() -> bool {
+    !ACTIVE_FRAME.with(Cell::get).is_null()
+}
+
+pub(super) fn with_active_frame<T>(operation: impl FnOnce(&Frame<'_>) -> T) -> Option<T> {
+    let address = ACTIVE_FRAME.with(Cell::get);
+    if address.is_null() {
+        return None;
+    }
+    Some(operation(unsafe { &*address.cast::<Frame<'_>>() }))
 }
 
 pub(super) fn valid_version(version: i32) -> bool {
@@ -182,25 +233,6 @@ pub(super) fn valid_version(version: i32) -> bool {
 
 pub(super) fn env_pointer() -> usize {
     ENV.with(|env| std::ptr::from_ref(env) as usize)
-}
-
-pub(super) fn vm_pointer() -> usize {
-    static VM: OnceLock<usize> = OnceLock::new();
-    let vm = VM.get_or_init(|| {
-        // cite: art java_vm_ext.cc#gJniInvokeInterface
-        let mut table = [0; 8];
-        for (index, name) in [
-            (3, "DestroyJavaVM"),
-            (4, "AttachCurrentThread"),
-            (5, "DetachCurrentThread"),
-            (7, "AttachCurrentThreadAsDaemon"),
-        ] {
-            table[index] = register_missing("JavaVM", name);
-        }
-        table[6] = register_handler("JavaVM.GetEnv", get_env);
-        Box::leak(Box::new(table)).as_ptr() as usize
-    });
-    std::ptr::from_ref(vm) as usize
 }
 
 fn env_table() -> &'static [usize; 233] {
@@ -218,7 +250,10 @@ fn env_table() -> &'static [usize; 233] {
             (23, "DeleteLocalRef", delete_local_ref),
             (62, "CallVoidMethodV", call_void_method_v),
             (33, "GetMethodID", get_method_id),
+            (94, "GetFieldID", get_field_id),
             (113, "GetStaticMethodID", get_static_method_id),
+            (115, "CallStaticObjectMethodV", call_static_method_v::<b'L'>),
+            (130, "CallStaticIntMethodV", call_static_method_v::<b'I'>),
             (133, "CallStaticLongMethodV", call_static_method_v::<b'J'>),
             (142, "CallStaticVoidMethodV", call_static_method_v::<b'V'>),
             (144, "GetStaticFieldID", get_static_field_id),
@@ -263,24 +298,6 @@ fn env_table() -> &'static [usize; 233] {
         }
         table
     })
-}
-
-fn get_env(context: &mut CallContext) {
-    // cite: art java_vm_ext.cc#GetEnv, HandleGetEnv
-    let output = context.arg_ptr(1);
-    if output == 0 || context.arg_ptr(0) != vm_pointer() {
-        context.ret_i32(JNI_ERR);
-        return;
-    }
-    let (status, env) = if ACTIVE_FRAME.with(Cell::get).is_null() {
-        (JNI_EDETACHED, 0)
-    } else if !valid_version(context.arg_i32(2)) {
-        (JNI_EVERSION, 0)
-    } else {
-        (JNI_OK, env_pointer())
-    };
-    write_value(output, env);
-    context.ret_i32(status);
 }
 
 fn bounded_name(address: usize) -> Result<String> {
@@ -561,8 +578,16 @@ fn method_id(context: &mut CallContext, is_static: bool) {
     });
 }
 
+fn get_field_id(context: &mut CallContext) {
+    field_id(context, false);
+}
+
 fn get_static_field_id(context: &mut CallContext) {
-    // cite: art jni_internal.cc#GetStaticFieldID, FindFieldJNI
+    field_id(context, true);
+}
+
+fn field_id(context: &mut CallContext, is_static: bool) {
+    // cite: art jni_internal.cc#GetFieldID, GetStaticFieldID, FindFieldJNI
     with_env(context, |frame, context| {
         let class = frame.class(context.arg_ptr(1))?;
         let name = bounded_name(context.arg_ptr(2))?;
@@ -571,10 +596,16 @@ fn get_static_field_id(context: &mut CallContext) {
             context.ret_ptr(0);
             return Ok(());
         }
-        let Some(field) = frame
-            .program
-            .find_jni_static_field(&class, &name, &signature)?
-        else {
+        let found = if is_static {
+            frame
+                .program
+                .find_jni_static_field(&class, &name, &signature)?
+        } else {
+            frame
+                .program
+                .find_jni_instance_field(&class, &name, &signature)?
+        };
+        let Some(field) = found else {
             frame.throw(
                 "Ljava/lang/NoSuchFieldError;",
                 format!(
@@ -584,12 +615,13 @@ fn get_static_field_id(context: &mut CallContext) {
             context.ret_ptr(0);
             return Ok(());
         };
+        let key = (field, is_static);
         let mut fields = frame.program.jni.field_ids.borrow_mut();
         let index = fields
             .iter()
-            .position(|known| *known == field)
+            .position(|known| *known == key)
             .unwrap_or_else(|| {
-                fields.push(field);
+                fields.push(key);
                 fields.len() - 1
             });
         context.ret_ptr(index + 1);
@@ -780,7 +812,12 @@ fn call_static_method_v<const RETURN: u8>(context: &mut CallContext) {
             .get(&context.arg_ptr(2))
             .cloned()
             .ok_or_else(|| WinedroidError::new("unknown JNI method ID"))?;
-        if method.proto.return_type.as_bytes() != [RETURN] {
+        let return_matches = if RETURN == b'L' {
+            method.proto.return_type.starts_with('L') || method.proto.return_type.starts_with('[')
+        } else {
+            method.proto.return_type.as_bytes() == [RETURN]
+        };
+        if !return_matches {
             return Err(WinedroidError::new(format!(
                 "CallStatic{}MethodV on {}",
                 char::from(RETURN),
@@ -808,6 +845,10 @@ fn call_static_method_v<const RETURN: u8>(context: &mut CallContext) {
         {
             DexExecutionResult::Value(DexValue::Long(value)) if RETURN == b'J' => {
                 context.ret_i64(value)
+            }
+            DexExecutionResult::Int(value) if RETURN == b'I' => context.ret_i32(value),
+            DexExecutionResult::Value(value) if RETURN == b'L' => {
+                context.ret_ptr(frame.reference(value))
             }
             DexExecutionResult::Void if RETURN == b'V' => {}
             DexExecutionResult::Throw(exception) => {
@@ -925,12 +966,12 @@ fn delete_global_ref(context: &mut CallContext) {
 
 fn get_java_vm(context: &mut CallContext) {
     // cite: art jni_internal.cc#GetJavaVM
-    with_env(context, |_, context| {
+    with_env(context, |frame, context| {
         let output = context.arg_ptr(1);
         if output == 0 {
             return Err(WinedroidError::new("null JNI JavaVM output"));
         }
-        write_value(output, vm_pointer());
+        write_value(output, frame.program.vm_pointer());
         context.ret_i32(JNI_OK);
         Ok(())
     });
@@ -954,7 +995,7 @@ fn new_string_utf(context: &mut CallContext) {
     });
 }
 
-fn decode_new_string_utf(bytes: &[u8]) -> Result<String> {
+pub(super) fn decode_new_string_utf(bytes: &[u8]) -> Result<String> {
     // cite: art jni_internal.cc#VisitUtf8Chars, DecodeModifiedUtf8Character, kBadUtf8ReplacementChar, NewStringUTFVisitor
     let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -1272,7 +1313,7 @@ mod tests {
         assert_eq!(get(153, "precise", "D").f64(), 0.0);
         let ratio = static_field_id(&frame, STATICS, "ratio", "F").unwrap();
         program.write_stored_static_field(
-            &program.jni.field_ids.borrow()[ratio - 1].clone(),
+            &program.jni.field_ids.borrow()[ratio - 1].0.clone(),
             DexValue::Int(0x4020_0000),
         );
         assert_eq!(get(152, "ratio", "F").f32(), 2.5);
@@ -1357,6 +1398,42 @@ mod tests {
         );
     }
 
+    fn instance_field_id(frame: &Frame<'_>, name: &str, signature: &str) -> usize {
+        let name = std::ffi::CString::new(name).unwrap();
+        let signature = std::ffi::CString::new(signature).unwrap();
+        let call = CallBuilder::new(env_table()[94])
+            .ptr(env_pointer())
+            .ptr(frame.class_reference(STATICS))
+            .ptr(name.as_ptr() as usize)
+            .ptr(signature.as_ptr() as usize);
+        frame.call(call).unwrap().u64() as usize
+    }
+
+    #[test]
+    fn art_get_field_id_slot_94_finds_instance_fields_and_refuses_static_absent_and_mistyped_ones()
+    {
+        // cite: art jni_internal.cc#gJniNativeInterface, GetFieldID, FindFieldJNI
+        // cite: art class.cc#FindInstanceField
+        let program = statics();
+        let frame = Frame::new(&program, 0);
+        let instance = instance_field_id(&frame, "instance", "I");
+
+        assert_ne!(instance, 0);
+        assert!(frame.exception().is_none());
+        assert_eq!(instance_field_id(&frame, "instance", "I"), instance);
+        for (name, signature) in [("count", "I"), ("absent", "I"), ("instance", "J")] {
+            assert_eq!(instance_field_id(&frame, name, signature), 0, "{name}");
+            assert!(program.value_matches_type(
+                &frame.exception.borrow_mut().take().unwrap(),
+                "Ljava/lang/NoSuchFieldError;"
+            ));
+        }
+        assert!(
+            frame.call(static_access(150, instance)).is_err(),
+            "an instance field ID is not a static field ID"
+        );
+    }
+
     #[test]
     fn art_static_field_access_refuses_absent_unmodelled_and_mistyped_fields() {
         // cite: art jni_internal.cc#FindFieldJNI, GetStaticFieldID
@@ -1378,7 +1455,7 @@ mod tests {
             Some(DexValue::Int(
                 frame.call(static_access(150, sdk)).unwrap().i32()
             )),
-            bootstrap_static_field(&program.jni.field_ids.borrow()[sdk - 1])
+            bootstrap_static_field(&program.jni.field_ids.borrow()[sdk - 1].0)
         );
         assert!(static_field_id(&frame, "Ljava/lang/Thread;", "absent", "I").is_err());
         let count = static_field_id(&frame, STATICS, "count", "I").unwrap();

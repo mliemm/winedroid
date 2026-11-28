@@ -10,6 +10,20 @@ impl DexRunInvocationHandler<'_> {
             .method_id(self.current_dex_file_index, invocation.method_index)?;
 
         trace_invocation(self.depth, &invocation, &method);
+        self.program.serve_attachment_requests();
+        if matches!(
+            method.class_descriptor.as_str(),
+            "Ljava/util/concurrent/LinkedBlockingQueue;"
+                | "Ljava/util/concurrent/ArrayBlockingQueue;"
+                | "Ljava/util/concurrent/LinkedBlockingDeque;"
+                | "Ljava/util/concurrent/BlockingQueue;"
+        ) && method.name == "take"
+            && method.proto.descriptor_is("()Ljava/lang/Object;")
+        {
+            if let Some(result) = self.program.blocking_queue_take(&invocation, self.depth)? {
+                return Ok(invocation_result_from_execution(result));
+            }
+        }
         let records_menu_inflate = is_menu_inflater_inflate_method(&method);
         if records_menu_inflate {
             self.program.record_menu_inflate(&invocation)?;
@@ -466,6 +480,16 @@ impl DexRunInvocationHandler<'_> {
                 self.program.system_load_library_result(&invocation)?
             };
             if let Some(result) = result {
+                return Ok(invocation_result_from_execution(result));
+            }
+        }
+
+        if method.class_descriptor == "Ljava/io/Reader;"
+            && method.name == "read"
+            && proto_descriptor == "([C)I"
+            && !self.program.guest_overrides(&method, Some(&invocation))
+        {
+            if let Some(result) = self.program.reader_read_array(&invocation, self.depth)? {
                 return Ok(invocation_result_from_execution(result));
             }
         }

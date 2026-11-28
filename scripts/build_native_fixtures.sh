@@ -108,12 +108,13 @@ build_variant() {
     local out="$OUT_ROOT/$label"
     local work
     work="$(mktemp -d)"
-    mkdir -p "$out" "$work/stubs" "$work/stubs_bridge" "$work/stubs_core" "$work/stubs_threads" "$work/stubs_signals" "$work/stubs_io" "$work/stubs_net" \
+    mkdir -p "$out" "$work/stubs" "$work/stubs_jni" "$work/stubs_bridge" "$work/stubs_core" "$work/stubs_threads" "$work/stubs_signals" "$work/stubs_io" "$work/stubs_net" \
         "$work/stubs_phdr" "$work/stubs_unwind" "$work/stubs_cxx"
     rm -f "$out"/*.so
 
     make_stub libc.so "$work/stubs" strlen memcpy malloc free snprintf \
         pthread_mutex_lock pthread_mutex_unlock __cxa_atexit __stack_chk_fail __tls_get_addr __fx_record
+    make_stub libc.so "$work/stubs_jni" strlen __stack_chk_fail pthread_create pthread_join
     make_stub libc.so "$work/stubs_io" \
         __errno __fgets_chk __fread_chk __fprintf_chk __fwrite_chk __snprintf_chk __sprintf_chk __stack_chk_fail __swprintf_chk __vsnprintf_chk __vsprintf_chk \
         close fclose feof fflush fgetc fopen fprintf fputs fread fscanf fseek ftell fwrite getline malloc free memcmp memcpy memset mmap mprotect munmap \
@@ -184,7 +185,7 @@ build_variant() {
     link fx_order_parent "$page" "$work" "$out" -lfx_order_child -lc -ldl -rpath '$ORIGIN/dep'
 
     compile fx_jni "$work"
-    link fx_jni "$page" "$work" "$out" -lc
+    STUB_DIR="$work/stubs_jni" link fx_jni "$page" "$work" "$out" -lc
 
     compile fx_bridge "$work"
     STUB_DIR="$work/stubs_bridge" link fx_bridge "$page" "$work" "$out" -lc

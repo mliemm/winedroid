@@ -839,6 +839,37 @@ fn builtin_collections_singleton_list_stores_one_value() {
     );
 }
 
+// cite: libcore CopyOnWriteArrayList.java#get, elementAt, add
+#[test]
+fn libcore_copy_on_write_array_list_get_checks_array_bounds() {
+    let program = DexProgram::new(Vec::new());
+    let class = "Ljava/util/concurrent/CopyOnWriteArrayList;";
+    let get = builtin_method(class, "get", "Ljava/lang/Object;", &["I"]);
+    let add = builtin_method(class, "add", "Z", &["Ljava/lang/Object;"]);
+    let list = program.allocate_object(class.to_owned());
+    let call = |index| {
+        program.invoke_builtin_method(
+            &get,
+            Some(&test_invocation(vec![list.clone(), DexValue::Int(index)])),
+        )
+    };
+    for index in [-1, 0] {
+        assert!(
+            matches!(call(index), Some(DexExecutionResult::Throw(DexValue::Object(exception))) if exception.class_descriptor.as_ref() == "Ljava/lang/ArrayIndexOutOfBoundsException;")
+        );
+    }
+    let value = DexValue::String(std::rc::Rc::from("first"));
+    for item in [value.clone(), DexValue::Null] {
+        assert_eq!(
+            program.invoke_builtin_method(&add, Some(&test_invocation(vec![list.clone(), item]))),
+            Some(DexExecutionResult::Int(1))
+        );
+    }
+    assert_eq!(call(0), Some(DexExecutionResult::Value(value)));
+    assert_eq!(call(1), Some(DexExecutionResult::Value(DexValue::Null)));
+    assert!(matches!(call(2), Some(DexExecutionResult::Throw(_))));
+}
+
 // cite: libcore CopyOnWriteArrayList.java#CopyOnWriteArrayList
 #[test]
 fn builtin_copy_on_write_array_list_copies_collection_contents() {
@@ -3930,5 +3961,128 @@ fn libcore_linked_list_descending_iterator_walks_from_the_tail() {
     assert_eq!(
         seen,
         ["c", "b", "a"].map(|value| Some(DexExecutionResult::Value(string(value))))
+    );
+}
+
+// cite: libcore LinkedList.java#getLast, getFirst, pollLast
+#[test]
+fn builtin_linked_list_end_accessors_read_and_remove_values() {
+    let program = DexProgram::new(Vec::new());
+    let add = builtin_method(
+        "Ljava/util/LinkedList;",
+        "add",
+        "Z",
+        &["Ljava/lang/Object;"],
+    );
+    let get_last = builtin_method(
+        "Ljava/util/LinkedList;",
+        "getLast",
+        "Ljava/lang/Object;",
+        &[],
+    );
+    let get_first = builtin_method(
+        "Ljava/util/LinkedList;",
+        "getFirst",
+        "Ljava/lang/Object;",
+        &[],
+    );
+    let poll_last = builtin_method(
+        "Ljava/util/LinkedList;",
+        "pollLast",
+        "Ljava/lang/Object;",
+        &[],
+    );
+    let list = program.allocate_object("Ljava/util/LinkedList;".to_owned());
+    for value in [1, 2] {
+        assert_eq!(
+            program.invoke_builtin_method(
+                &add,
+                Some(&test_invocation(vec![list.clone(), DexValue::Int(value)]))
+            ),
+            Some(DexExecutionResult::Int(1))
+        );
+    }
+    assert_eq!(
+        program.invoke_builtin_method(&get_first, Some(&test_invocation(vec![list.clone()]))),
+        Some(DexExecutionResult::Value(DexValue::Int(1)))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&get_last, Some(&test_invocation(vec![list.clone()]))),
+        Some(DexExecutionResult::Value(DexValue::Int(2)))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&poll_last, Some(&test_invocation(vec![list.clone()]))),
+        Some(DexExecutionResult::Value(DexValue::Int(2)))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&get_last, Some(&test_invocation(vec![list.clone()]))),
+        Some(DexExecutionResult::Value(DexValue::Int(1)))
+    );
+    program.invoke_builtin_method(&poll_last, Some(&test_invocation(vec![list.clone()])));
+    assert!(matches!(
+        program.invoke_builtin_method(&get_last, Some(&test_invocation(vec![list]))),
+        Some(DexExecutionResult::Throw(value))
+            if value_class_descriptor(&value) == Some("Ljava/util/NoSuchElementException;")
+    ));
+}
+
+// cite: libcore AbstractCollection.java#addAll
+#[test]
+fn builtin_linked_list_add_all_appends_collection_values() {
+    let program = DexProgram::new(Vec::new());
+    let source = program.allocate_object("Ljava/util/ArrayList;".to_owned());
+    let target = program.allocate_object("Ljava/util/LinkedList;".to_owned());
+    let add = builtin_method("Ljava/util/ArrayList;", "add", "Z", &["Ljava/lang/Object;"]);
+    let add_all = builtin_method(
+        "Ljava/util/LinkedList;",
+        "addAll",
+        "Z",
+        &["Ljava/util/Collection;"],
+    );
+    let get_last = builtin_method(
+        "Ljava/util/LinkedList;",
+        "getLast",
+        "Ljava/lang/Object;",
+        &[],
+    );
+    for value in [1, 2] {
+        program.invoke_builtin_method(
+            &add,
+            Some(&test_invocation(vec![source.clone(), DexValue::Int(value)])),
+        );
+    }
+    assert_eq!(
+        program.invoke_builtin_method(
+            &add_all,
+            Some(&test_invocation(vec![target.clone(), source]))
+        ),
+        Some(DexExecutionResult::Int(1))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&get_last, Some(&test_invocation(vec![target]))),
+        Some(DexExecutionResult::Value(DexValue::Int(2)))
+    );
+}
+
+// cite: libcore BlockingQueue.java#take
+#[test]
+fn blocking_queue_take_pops_available_items_and_refuses_to_deadlock() {
+    let program = DexProgram::new(Vec::new());
+    let queue = program.allocate_object("Ljava/util/concurrent/LinkedBlockingQueue;".to_owned());
+    let invocation = test_invocation(vec![queue.clone()]);
+    assert!(program.blocking_queue_take(&invocation, 0).is_err());
+
+    program
+        .runtime
+        .borrow_mut()
+        .list_entries
+        .entry(map_identity_key(&queue))
+        .or_default()
+        .push(DexValue::String(std::rc::Rc::from("task")));
+    assert_eq!(
+        program.blocking_queue_take(&invocation, 0).unwrap(),
+        Some(DexExecutionResult::Value(DexValue::String(
+            std::rc::Rc::from("task")
+        )))
     );
 }

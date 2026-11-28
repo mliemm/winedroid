@@ -10,18 +10,22 @@ const LDR_X_UNSIGNED_OFFSET: u32 = 0xF940_0000;
 const LDR_X_MASK: u32 = 0xFFC0_0000;
 const BLR_BR_MASK: u32 = 0xFFDF_FC1F;
 const BLR_BR_OPCODE: u32 = 0xD61F_0000;
-const ENV_CALLS: [&str; 17] = [
+const ENV_CALLS: [&str; 21] = [
     "CallIntMethod",
     "CallStaticLongMethodV",
     "CallStaticVoidMethodV",
     "CallStaticVoidMethod",
+    "DeleteGlobalRef",
     "FindClass",
     "GetArrayLength",
     "GetByteArrayElements",
+    "GetFieldID",
+    "GetJavaVM",
     "GetMethodID",
     "GetStaticMethodID",
     "GetStringUTFChars",
     "NewByteArray",
+    "NewGlobalRef",
     "NewStringUTF",
     "RegisterNatives",
     "ReleaseByteArrayElements",
@@ -29,20 +33,24 @@ const ENV_CALLS: [&str; 17] = [
     "SetByteArrayRegion",
     "ThrowNew",
 ];
-const VM_CALLS: [&str; 1] = ["GetEnv"];
+const VM_CALLS: [&str; 3] = ["AttachCurrentThread", "DetachCurrentThread", "GetEnv"];
 // cite: art jni_internal.cc#gJniNativeInterface
-const ART_ENV_SLOTS: [(&str, u64); 17] = [
+const ART_ENV_SLOTS: [(&str, u64); 21] = [
     ("CallIntMethod", 49),
     ("CallStaticLongMethodV", 133),
     ("CallStaticVoidMethodV", 142),
     ("CallStaticVoidMethod", 141),
+    ("DeleteGlobalRef", 22),
     ("FindClass", 6),
     ("GetArrayLength", 171),
     ("GetByteArrayElements", 184),
+    ("GetFieldID", 94),
+    ("GetJavaVM", 219),
     ("GetMethodID", 33),
     ("GetStaticMethodID", 113),
     ("GetStringUTFChars", 169),
     ("NewByteArray", 176),
+    ("NewGlobalRef", 21),
     ("NewStringUTF", 167),
     ("RegisterNatives", 215),
     ("ReleaseByteArrayElements", 192),
@@ -51,7 +59,11 @@ const ART_ENV_SLOTS: [(&str, u64); 17] = [
     ("ThrowNew", 14),
 ];
 // cite: art java_vm_ext.cc#gJniInvokeInterface
-const ART_VM_SLOTS: [(&str, u64); 1] = [("GetEnv", 6)];
+const ART_VM_SLOTS: [(&str, u64); 3] = [
+    ("AttachCurrentThread", 4),
+    ("DetachCurrentThread", 5),
+    ("GetEnv", 6),
+];
 const SLOT_SIZE: u64 = 8;
 const PLT_BASE_REGISTER: u32 = 16;
 const LOOKBACK_WORDS: usize = 6;
@@ -123,8 +135,8 @@ fn fixture_source_fx_jni_calls_exactly_the_jni_slots_its_source_names() {
 
     assert_eq!(
         expected.len(),
-        17,
-        "seventeen distinct slot offsets are named in the source, FindClass and GetEnv share one"
+        23,
+        "twenty three distinct slot offsets are named in the source, FindClass and GetEnv share one"
     );
     for directory in VARIANT_DIRECTORIES {
         let binary = fs::read(

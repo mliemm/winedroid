@@ -21,7 +21,56 @@ public class Native {
 
     public static native void bumpPinnedAndRelease(byte[] data);
 
+    public static native int startAttached(String name);
+
+    public static native int joinAttached(String name);
+
+    public static native int attachInsideNative();
+
+    public static native int detachInsideNative();
+
+    public static native String selfProbe();
+
+    public static synchronized native int heldProbe();
+
     public static int recorded;
+
+    public static String threadName;
+
+    public static Thread thread;
+
+    public int counter;
+
+    public static Object lock;
+
+    public static String probe;
+
+    public static void contend(int value) {
+        synchronized (lock) {
+            recorded = value;
+        }
+    }
+
+    public static void await() throws InterruptedException {
+        synchronized (lock) {
+            lock.wait();
+        }
+    }
+
+    public static void awaitFor(long millis) throws InterruptedException {
+        synchronized (lock) {
+            lock.wait(millis);
+        }
+    }
+
+    public static void callSelf() {
+        probe = selfProbe();
+    }
+
+    public static void recordCurrentThread() {
+        thread = Thread.currentThread();
+        threadName = thread.getName();
+    }
 
     public static void record(int value) {
         recorded = value;

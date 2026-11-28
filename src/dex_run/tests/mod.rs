@@ -36,6 +36,7 @@ mod java_json_collection_extra;
 mod java_lists;
 mod java_maps;
 mod java_math_util;
+mod java_net;
 mod java_properties;
 mod java_reflection;
 mod java_regex_util;

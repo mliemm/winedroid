@@ -1119,3 +1119,46 @@ fn libcore_json_object_get_string_coerces_parsed_booleans() {
         );
     }
 }
+
+// cite: libcore JSONObject.java#remove
+#[test]
+fn libcore_json_object_remove_returns_the_previous_value() {
+    let program = DexProgram::new(Vec::new());
+    let put = builtin_method(
+        "Lorg/json/JSONObject;",
+        "put",
+        "Lorg/json/JSONObject;",
+        &["Ljava/lang/String;", "Ljava/lang/Object;"],
+    );
+    let remove = builtin_method(
+        "Lorg/json/JSONObject;",
+        "remove",
+        "Ljava/lang/Object;",
+        &["Ljava/lang/String;"],
+    );
+    let object = program.allocate_object("Lorg/json/JSONObject;".to_owned());
+    let key = DexValue::String(std::rc::Rc::from("key"));
+    let value = DexValue::String(std::rc::Rc::from("value"));
+    assert_eq!(
+        program.invoke_builtin_method(
+            &put,
+            Some(&test_invocation(vec![
+                object.clone(),
+                key.clone(),
+                value.clone()
+            ]))
+        ),
+        Some(DexExecutionResult::Value(object.clone()))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(
+            &remove,
+            Some(&test_invocation(vec![object.clone(), key.clone()]))
+        ),
+        Some(DexExecutionResult::Value(value))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&remove, Some(&test_invocation(vec![object, key]))),
+        Some(DexExecutionResult::Value(DexValue::Null))
+    );
+}

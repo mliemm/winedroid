@@ -267,6 +267,47 @@ impl DexProgram {
             return Some(DexExecutionResult::Int(value));
         }
 
+        // cite: libcore ThreadLocalRandom.java#nextInt, internalNextInt
+        if method.class_descriptor == "Ljava/util/concurrent/ThreadLocalRandom;" {
+            let invocation = invocation?;
+            match method.proto.descriptor().as_str() {
+                "()I" => {
+                    let value = self.random_next_unbounded_int(invocation).ok()??;
+
+                    return Some(DexExecutionResult::Int(value));
+                }
+                "(I)I" => {
+                    let value = self.random_next_int(invocation).ok()??;
+
+                    return Some(DexExecutionResult::Int(value));
+                }
+                "(II)I" => {
+                    let DexValue::Int(origin) = invocation.arguments.get(1)? else {
+                        return None;
+                    };
+                    let DexValue::Int(bound) = invocation.arguments.get(2)? else {
+                        return None;
+                    };
+                    if origin >= bound {
+                        return Some(DexExecutionResult::Throw(
+                            self.allocate_object("Ljava/lang/IllegalArgumentException;".to_owned()),
+                        ));
+                    }
+                    let ranged = DexInvocation {
+                        arguments: smallvec::smallvec![
+                            invocation.arguments[0].clone(),
+                            DexValue::Int(bound - origin),
+                        ],
+                        ..invocation.clone()
+                    };
+                    let value = self.random_next_int(&ranged).ok()??;
+
+                    return Some(DexExecutionResult::Int(origin + value));
+                }
+                _ => {}
+            }
+        }
+
         None
     }
 }

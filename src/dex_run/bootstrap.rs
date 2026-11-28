@@ -218,6 +218,18 @@ pub(super) fn bootstrap_superclass_descriptor(class_descriptor: &str) -> Option<
         "Ljava/io/ByteArrayOutputStream;" => Some("Ljava/io/OutputStream;"),
         // cite: libcore OutputStream.java#OutputStream
         "Ljava/io/OutputStream;" => Some("Ljava/lang/Object;"),
+        // cite: libcore Reader.java#Reader
+        "Ljava/io/Reader;" => Some("Ljava/lang/Object;"),
+        // cite: libcore InputStreamReader.java#InputStreamReader
+        // cite: libcore BufferedReader.java#BufferedReader
+        // cite: libcore FileReader.java#FileReader
+        // cite: libcore StringReader.java#StringReader
+        // cite: libcore FilterReader.java#FilterReader
+        "Ljava/io/InputStreamReader;"
+        | "Ljava/io/BufferedReader;"
+        | "Ljava/io/FileReader;"
+        | "Ljava/io/StringReader;"
+        | "Ljava/io/FilterReader;" => Some("Ljava/io/Reader;"),
         // cite: libcore StringWriter.java#StringWriter
         "Ljava/io/StringWriter;" => Some("Ljava/io/Writer;"),
         // cite: libcore ObjectOutputStream.java#ObjectOutputStream
@@ -583,6 +595,8 @@ pub(super) fn bootstrap_direct_interface_descriptors(
         // cite: libcore ZipFile.java#ZipFile
         // cite: libcore InputStream.java#InputStream
         "Ljava/util/zip/ZipFile;" | "Ljava/io/InputStream;" => &["Ljava/io/Closeable;"],
+        // cite: libcore Reader.java#Reader
+        "Ljava/io/Reader;" => &["Ljava/io/Closeable;", "Ljava/lang/Readable;"],
         // cite: libcore Closeable.java#Closeable
         "Ljava/io/Closeable;" => &["Ljava/lang/AutoCloseable;"],
         // cite: libcore CRC32.java#CRC32
@@ -784,6 +798,7 @@ pub(super) fn is_bootstrap_interface_descriptor(class_descriptor: &str) -> bool 
             | "Ljava/lang/Cloneable;"
             | "Ljava/io/Serializable;"
             | "Ljava/lang/Iterable;"
+            | "Ljava/lang/Readable;"
             | "Ljava/lang/Runnable;"
             | "Ljava/lang/reflect/Type;"
             // cite: libcore ParameterizedType.java#ParameterizedType

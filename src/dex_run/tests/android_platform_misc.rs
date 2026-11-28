@@ -2439,3 +2439,23 @@ fn frameworks_base_sparse_array_capacity_constructor_starts_empty_and_rejects_ne
         "SparseLongArray(-1) allocates new long[-1] and throws NegativeArraySizeException"
     );
 }
+
+// cite: frameworks-base Debug.java#threadCpuTimeNanos
+#[test]
+fn builtin_debug_thread_cpu_time_is_non_negative() {
+    let program = DexProgram::new(Vec::new());
+    let method = DexMethodId {
+        class_descriptor: "Landroid/os/Debug;".to_owned(),
+        name: "threadCpuTimeNanos".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "J".to_owned(),
+            return_type: "J".to_owned(),
+            parameters: Vec::new(),
+        },
+    };
+
+    assert!(matches!(
+        program.invoke_builtin_method(&method, None),
+        Some(DexExecutionResult::Value(DexValue::Long(value))) if value >= 0
+    ));
+}

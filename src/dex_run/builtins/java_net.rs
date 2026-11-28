@@ -27,6 +27,67 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
+        // cite: libcore URL.java#getProtocol, getHost, getPort, getPath, getQuery, getFile, getRef, getUserInfo, getAuthority, getDefaultPort
+        if method.class_descriptor == "Ljava/net/URL;"
+            && matches!(
+                method.name.as_str(),
+                "getProtocol"
+                    | "getHost"
+                    | "getPort"
+                    | "getDefaultPort"
+                    | "getPath"
+                    | "getQuery"
+                    | "getFile"
+                    | "getRef"
+                    | "getUserInfo"
+                    | "getAuthority"
+            )
+        {
+            let invocation = invocation?;
+            let url = invocation.arguments.first()?;
+            let DexValue::String(spec) = self.read_stored_instance_field(url, &url_spec_field())?
+            else {
+                return None;
+            };
+            let parts = url_parts(&spec)?;
+            let value = match method.name.as_str() {
+                "getProtocol" => DexValue::String(std::rc::Rc::from(parts.scheme)),
+                "getHost" => match parts.host {
+                    Some(host) => DexValue::String(std::rc::Rc::from(host)),
+                    None => DexValue::Null,
+                },
+                "getPort" => DexValue::Int(parts.port.unwrap_or(-1)),
+                "getDefaultPort" => DexValue::Int(default_url_port(&parts.scheme)),
+                "getPath" => DexValue::String(std::rc::Rc::from(parts.path)),
+                "getQuery" => match parts.query {
+                    Some(query) => DexValue::String(std::rc::Rc::from(query)),
+                    None => DexValue::Null,
+                },
+                "getFile" => DexValue::String(std::rc::Rc::from(match parts.query {
+                    Some(query) => format!("{}?{query}", parts.path),
+                    None => parts.path.to_owned(),
+                })),
+                "getRef" => match parts.fragment {
+                    Some(fragment) => DexValue::String(std::rc::Rc::from(fragment)),
+                    None => DexValue::Null,
+                },
+                "getUserInfo" => match parts.user_info {
+                    Some(user_info) => DexValue::String(std::rc::Rc::from(user_info)),
+                    None => DexValue::Null,
+                },
+                "getAuthority" => match parts.authority {
+                    Some(authority) => DexValue::String(std::rc::Rc::from(authority)),
+                    None => DexValue::Null,
+                },
+                _ => return None,
+            };
+
+            return Some(match value {
+                DexValue::Int(value) => DexExecutionResult::Int(value),
+                value => DexExecutionResult::Value(value),
+            });
+        }
+
         if method.matches_builtin_signature(
             "Ljava/net/URL;",
             "openConnection",
@@ -486,4 +547,91 @@ fn url_encode_form(value: &str) -> String {
     }
 
     encoded
+}
+
+// cite: libcore URL.java#getProtocol, getHost, getPort, getPath, getQuery, getRef, getAuthority
+struct UrlParts {
+    scheme: String,
+    authority: Option<String>,
+    user_info: Option<String>,
+    host: Option<String>,
+    port: Option<i32>,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+}
+
+fn url_parts(spec: &str) -> Option<UrlParts> {
+    let (scheme, rest) = spec.split_once(':')?;
+    let (authority, remainder) = match rest.strip_prefix("//") {
+        Some(rest) => {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            (Some(&rest[..end]), &rest[end..])
+        }
+        None => (None, rest),
+    };
+    let (path, query, fragment) = split_url_path(remainder);
+    let (user_info, host, port) = match authority {
+        Some(authority) => parse_url_authority(authority),
+        None => (None, None, None),
+    };
+
+    Some(UrlParts {
+        scheme: scheme.to_ascii_lowercase(),
+        authority: authority.map(str::to_owned),
+        user_info: user_info.map(str::to_owned),
+        host: host.map(str::to_owned),
+        port,
+        path: path.to_owned(),
+        query: query.map(str::to_owned),
+        fragment: fragment.map(str::to_owned),
+    })
+}
+
+fn split_url_path(value: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (before_fragment, fragment) = match value.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (value, None),
+    };
+    let (path, query) = match before_fragment.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (before_fragment, None),
+    };
+
+    (path, query, fragment)
+}
+
+fn parse_url_authority(authority: &str) -> (Option<&str>, Option<&str>, Option<i32>) {
+    let (user_info, host_port) = match authority.rsplit_once('@') {
+        Some((user_info, host_port)) => (Some(user_info), host_port),
+        None => (None, authority),
+    };
+    if host_port.is_empty() {
+        return (user_info, None, None);
+    }
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return (user_info, None, None);
+        };
+        let host_end = end + 2;
+        let host = &host_port[..host_end];
+        let port = host_port[host_end..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok());
+
+        return (user_info, Some(host), port);
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => (user_info, Some(host), port.parse().ok()),
+        None => (user_info, Some(host_port), None),
+    }
+}
+
+fn default_url_port(scheme: &str) -> i32 {
+    match scheme {
+        "http" => 80,
+        "https" => 443,
+        "ftp" => 21,
+        _ => -1,
+    }
 }

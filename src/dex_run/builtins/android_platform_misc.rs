@@ -13,19 +13,17 @@ impl DexProgram {
             return Some(DexExecutionResult::Int(0));
         }
 
+        // cite: frameworks-base Log.java#v, d, i, w, e, wtf, println
         if method.class_descriptor == "Landroid/util/Log;"
-            && method.name == "i"
-            && method
-                .proto
-                .descriptor_is("(Ljava/lang/String;Ljava/lang/String;)I")
-        {
-            return Some(DexExecutionResult::Int(0));
-        }
-
-        if method.class_descriptor == "Landroid/util/Log;"
-            && method.name == "e"
-            && method.proto.descriptor()
-                == "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I"
+            && matches!(
+                method.name.as_str(),
+                "v" | "d" | "i" | "w" | "e" | "wtf" | "println"
+            )
+            && matches!(
+                method.proto.descriptor().as_str(),
+                "(Ljava/lang/String;Ljava/lang/String;)I"
+                    | "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I"
+            )
         {
             return Some(DexExecutionResult::Int(0));
         }
@@ -42,6 +40,27 @@ impl DexProgram {
             return Some(DexExecutionResult::Value(DexValue::String(
                 std::rc::Rc::from(text),
             )));
+        }
+
+        // cite: frameworks-base Debug.java#threadCpuTimeNanos
+        if method.class_descriptor == "Landroid/os/Debug;"
+            && method.name == "threadCpuTimeNanos"
+            && method.proto.descriptor_is("()J")
+        {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+            let value = if status == 0 {
+                time.tv_sec
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(time.tv_nsec)
+            } else {
+                0
+            };
+
+            return Some(DexExecutionResult::Value(DexValue::Long(value)));
         }
 
         if method.class_descriptor == "Landroid/os/Trace;"

@@ -3,6 +3,64 @@ use crate::capability_fs::MetadataKind;
 use crate::external_storage::ExternalStorageAccess;
 
 impl DexProgram {
+    // cite: libcore Reader.java#read
+    // cite: art interpreter_common.h#DoInvoke, FindMethodToCall
+    pub(in crate::dex_run) fn reader_read_array(
+        &self,
+        invocation: &DexInvocation,
+        depth: usize,
+    ) -> Result<Option<DexExecutionResult>> {
+        let [receiver, array] = invocation.arguments.as_slice() else {
+            return Ok(None);
+        };
+        if matches!(array, DexValue::Null | DexValue::Int(0)) {
+            return Ok(Some(self.null_pointer_exception_result()));
+        }
+        let Some(length) = self.array_length(array) else {
+            return Ok(None);
+        };
+        let Some(class) = value_class_descriptor(receiver) else {
+            return Ok(None);
+        };
+        let method = DexMethodId {
+            class_descriptor: class.to_owned(),
+            name: "read".to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: "ILII".to_owned(),
+                return_type: "I".to_owned(),
+                parameters: vec!["[C".to_owned(), "I".to_owned(), "I".to_owned()],
+            },
+        };
+        let args = vec![
+            receiver.clone(),
+            array.clone(),
+            DexValue::Int(0),
+            DexValue::Int(length),
+        ];
+        if let Some(resolved) = self.resolve_exact_method_in_class_hierarchy(class, &method)? {
+            return Ok(Some(self.execute_method(
+                None,
+                &resolved,
+                Some(&args),
+                depth + 1,
+            )?));
+        }
+        let mut forwarded = invocation.clone();
+        forwarded.arguments = args.into_iter().collect();
+        let mut current = Some(class.to_owned());
+        while let Some(class_descriptor) = current {
+            let candidate = DexMethodId {
+                class_descriptor,
+                ..method.clone()
+            };
+            if let Some(result) = self.invoke_builtin_method(&candidate, Some(&forwarded)) {
+                return Ok(Some(result));
+            }
+            current = self.superclass_descriptor(&candidate.class_descriptor);
+        }
+        Ok(None)
+    }
+
     pub(super) fn invoke_java_io_builtin(
         &self,
         method: &DexMethodId,
@@ -808,8 +866,12 @@ impl DexProgram {
             && method.proto.descriptor_is("([CII)I")
         {
             let invocation = invocation?;
-            self.require_string_reader_receiver(invocation)?;
-            let value = self.read_string_reader_buffer(invocation)?;
+            if self.require_string_reader_receiver(invocation).is_some() {
+                let value = self.read_string_reader_buffer(invocation)?;
+
+                return Some(DexExecutionResult::Int(value));
+            }
+            let value = self.reader_read_char_array(invocation)?;
 
             return Some(DexExecutionResult::Int(value));
         }
@@ -851,6 +913,26 @@ impl DexProgram {
         {
             let invocation = invocation?;
             self.write_string_writer_string_range(invocation)?;
+
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Ljava/io/StringWriter;"
+            && method.name == "write"
+            && method.proto.descriptor_is("([C)V")
+        {
+            let invocation = invocation?;
+            self.write_string_writer_char_array(invocation)?;
+
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Ljava/io/StringWriter;"
+            && method.name == "write"
+            && method.proto.descriptor_is("([CII)V")
+        {
+            let invocation = invocation?;
+            self.write_string_writer_char_array_range(invocation)?;
 
             return Some(DexExecutionResult::Void);
         }
@@ -2216,6 +2298,50 @@ impl DexProgram {
         }
 
         Some(i32::from(encoded[0]))
+    }
+
+    // cite: libcore Reader.java#read
+    fn reader_read_char_array(&self, invocation: &DexInvocation) -> Option<i32> {
+        let [reader, array, DexValue::Int(offset), DexValue::Int(length)] =
+            invocation.arguments.as_slice()
+        else {
+            return None;
+        };
+        let offset = usize::try_from(*offset).ok()?;
+        let length = usize::try_from(*length).ok()?;
+        let array_key = map_identity_key(array);
+        {
+            let runtime = self.runtime.borrow();
+            let values = runtime.array_entries.get(&array_key)?;
+            if offset > values.len() || length > values.len() - offset {
+                return None;
+            }
+        }
+        if length == 0 {
+            return Some(0);
+        }
+
+        let mut units = Vec::with_capacity(length);
+        for _ in 0..length {
+            let value = self.reader_read_char(reader)?;
+            if value < 0 {
+                break;
+            }
+            units.push(value as u16);
+        }
+        if units.is_empty() {
+            return Some(-1);
+        }
+
+        {
+            let mut runtime = self.runtime.borrow_mut();
+            let values = runtime.array_entries.get_mut(&array_key)?;
+            for (index, unit) in units.iter().enumerate() {
+                values[offset + index] = DexValue::Int(i32::from(*unit));
+            }
+        }
+
+        i32::try_from(units.len()).ok()
     }
 
     fn reader_read_line(&self, reader: &DexValue) -> Option<DexValue> {

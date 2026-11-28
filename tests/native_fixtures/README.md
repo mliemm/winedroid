@@ -77,6 +77,13 @@ checked in binaries byte for byte.
   natives that call `GetStringUTFChars`, `ReleaseStringUTFChars`,
   `NewStringUTF`, `FindClass`, `GetMethodID`, `GetStaticMethodID`,
   `CallIntMethod`, `CallStaticVoidMethod`, `GetArrayLength` and `ThrowNew`.
+  `startAttached` and `joinAttached` run a `pthread_create` thread that calls
+  `GetEnv`, `AttachCurrentThread` with a `JavaVMAttachArgs` name,
+  `GetStaticMethodID`, `CallStaticVoidMethodV`, `GetFieldID` and
+  `DetachCurrentThread`; `attachInsideNative` and `detachInsideNative` call
+  `AttachCurrentThread` and `DetachCurrentThread` from a native method. It
+  links against its own throwaway `libc.so` stub that names `pthread_create`
+  and `pthread_join`.
 - `libfx_order_child.so`: constructors and destructors with explicit priorities
   101 and 102 that call the imported `__fx_record`, a read only literal pool
   of `mrs tpidr_el0` and shadow stack words in an executable section without

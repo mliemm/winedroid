@@ -3,6 +3,7 @@ use crate::native::{
     call_assign::CallBuilder, guest_context, loader::Loader, runtime::NativeRuntime,
 };
 
+mod attach;
 mod env;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -36,9 +37,13 @@ pub(super) struct JniState {
     bindings: RefCell<HashMap<NativeMethod, usize>>,
     method_ids: RefCell<HashMap<NativeMethod, usize>>,
     methods_by_id: RefCell<HashMap<usize, DexMethodId>>,
-    field_ids: RefCell<Vec<DexFieldId>>,
+    field_ids: RefCell<Vec<(DexFieldId, bool)>>,
     globals: RefCell<HashMap<usize, DexValue>>,
     native_buffers: RefCell<HashMap<usize, (DexValue, Vec<u8>)>>,
+    attached: RefCell<HashMap<u64, attach::Attachment>>,
+    running: RefCell<Vec<(DexValue, std::sync::Arc<attach::Hand>)>>,
+    next_attachment: RefCell<u64>,
+    vm: std::cell::OnceCell<attach::Vm>,
 }
 
 impl DexProgram {
@@ -96,7 +101,7 @@ impl DexProgram {
             };
             let frame = env::Frame::new(self, 0);
             let version = frame
-                .call(CallBuilder::new(address).ptr(env::vm_pointer()).ptr(0))?
+                .call(CallBuilder::new(address).ptr(self.vm_pointer()).ptr(0))?
                 .i32();
             if let Some(exception) = frame.exception() {
                 return Err(WinedroidError::new(format!(
@@ -223,6 +228,55 @@ impl DexProgram {
         }
     }
 
+    fn find_jni_instance_field(
+        &self,
+        class: &str,
+        name: &str,
+        signature: &str,
+    ) -> Result<Option<DexFieldId>> {
+        // cite: art jni_internal.cc#FindFieldJNI
+        // cite: art class.cc#FindInstanceField, FindDeclaredInstanceField
+        let mut unknown = None;
+        let mut current = Some(class.to_owned());
+        while let Some(class) = current {
+            let field = DexFieldId {
+                class_descriptor: class.clone(),
+                type_descriptor: signature.to_owned(),
+                name: name.to_owned(),
+            };
+            if let Some(loaded) = self.load_class(&class) {
+                for encoded in &loaded.class_def.instance_fields {
+                    if *self.field_id(loaded.dex_file_index, encoded.field_index)? == field {
+                        return Ok(Some(field));
+                    }
+                }
+            } else {
+                match bootstrap_declared_fields(&class) {
+                    Some(fields)
+                        if fields.iter().any(|declared| {
+                            declared.name == name
+                                && declared.type_descriptor == signature
+                                && declared.access_flags & DEX_ACC_STATIC == 0
+                        }) =>
+                    {
+                        return Ok(Some(field));
+                    }
+                    Some(_) => {}
+                    None => {
+                        unknown.get_or_insert_with(|| class.clone());
+                    }
+                }
+            }
+            current = self.superclass_descriptor(&class);
+        }
+        match unknown {
+            Some(class) => Err(WinedroidError::new(format!(
+                "next missing primitive: JNI instance field {name}:{signature} of framework class {class}"
+            ))),
+            None => Ok(None),
+        }
+    }
+
     fn find_native_method(&self, loader: &Loader, method: &DexMethodId) -> Result<Option<usize>> {
         // cite: art java_vm_ext.cc#FindNativeMethod, FindNativeMethodInternal
         let short_name = jni_short_name(&method.class_descriptor, &method.name);
@@ -239,6 +293,30 @@ impl DexProgram {
     }
 
     pub(super) fn execute_registered_native(
+        &self,
+        resolved: &ResolvedMethod,
+        arguments: &[DexValue],
+        depth: usize,
+    ) -> Result<DexExecutionResult> {
+        if resolved.encoded_method.access_flags & DEX_ACC_SYNCHRONIZED == 0 {
+            return self.execute_unlocked_native(resolved, arguments, depth);
+        }
+        // cite: art jni_compiler.cc#is_synchronized
+        let lock = if resolved.encoded_method.access_flags & DEX_ACC_STATIC != 0 {
+            DexValue::Reference(Rc::from(format!(
+                "Ljava/lang/Class;:{}",
+                resolved.method.class_descriptor
+            )))
+        } else {
+            arguments.first().cloned().unwrap_or(DexValue::Null)
+        };
+        self.monitor_enter(&lock)?;
+        let result = self.execute_unlocked_native(resolved, arguments, depth);
+        self.monitor_exit(&lock);
+        result
+    }
+
+    fn execute_unlocked_native(
         &self,
         resolved: &ResolvedMethod,
         arguments: &[DexValue],
@@ -291,7 +369,7 @@ impl DexProgram {
             (frame.reference(receiver.clone()), arguments)
         };
         let mut call = CallBuilder::new(address)
-            .ptr(env::env_pointer())
+            .ptr(frame.env_pointer())
             .ptr(receiver);
         let expected_words: usize = method
             .proto

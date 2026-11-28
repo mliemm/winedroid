@@ -580,6 +580,14 @@ pub trait DexInvocationHandler {
         )))
     }
 
+    fn monitor_enter(&mut self, _object: &DexValue) -> Result<()> {
+        Ok(())
+    }
+
+    fn monitor_exit(&mut self, _object: &DexValue) -> Result<()> {
+        Ok(())
+    }
+
     fn allocate_object(&mut self, instance: DexNewInstance) -> Result<DexNewInstanceResult> {
         Err(WinedroidError::new(format!(
             "DEX object allocation not implemented\ntype index: {}\ndestination register: v{}\nnext missing primitive: object allocation",
@@ -1559,9 +1567,18 @@ fn continue_code(
                 frame.set_register(destination_register, value)?;
                 pc += 2;
             }
-            0x1d | 0x1e => {
+            0x1d => {
                 let register = u16::from(high_byte(instruction));
-                frame.read_value(register)?;
+                let object = frame.read_value(register)?;
+                // cite: art interpreter_switch_impl-inl.h#MONITOR_ENTER
+                invocation_handler.monitor_enter(&object)?;
+                pc += 1;
+            }
+            0x1e => {
+                let register = u16::from(high_byte(instruction));
+                let object = frame.read_value(register)?;
+                // cite: art interpreter_switch_impl-inl.h#MONITOR_EXIT
+                invocation_handler.monitor_exit(&object)?;
                 pc += 1;
             }
             0x1f => {

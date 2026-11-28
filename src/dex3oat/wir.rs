@@ -1121,7 +1121,8 @@ pub fn lower_method(
                 lowered.push((pc, WirOp::Return { src: a8, ty }));
             }
             0x0e => lowered.push((pc, WirOp::ReturnVoid)),
-            0x00 | 0x1d | 0x1e => {}
+            0x00 => {}
+            0x1d | 0x1e => return None,
             0x02 => {
                 let src = *instructions.get(pc + 1)?;
                 let ty = type_at(verified, pc, src as usize)?;
@@ -1651,5 +1652,13 @@ mod tests {
         );
         assert_eq!(wir[1], (3, WirOp::ReturnVoid));
         assert_eq!(wir.len(), 2);
+    }
+
+    #[test]
+    fn art_methods_with_monitor_instructions_stay_in_the_interpreter() {
+        // cite: art interpreter_switch_impl-inl.h#MONITOR_ENTER, MONITOR_EXIT
+        let instructions = [0x001du16, 0x001e, 0x000e];
+        let verified = verify_method(&instructions, 1, &[RegType::Reference], &[], &Stub).unwrap();
+        assert_eq!(lower_method(&instructions, &verified, &Stub), None);
     }
 }

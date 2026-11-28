@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::bionic::abs_timeout::Deadline;
 use super::futex::{
-    lock_pi, queued_at, requeue, trylock_pi, unlock_pi, wait, wake, wake_op, EAGAIN, EDEADLK,
-    EINVAL, ENOSYS, EPERM, ETIMEDOUT, MATCH_ANY,
+    lock_pi, park_woken_waiter, queued_at, requeue, trylock_pi, unlock_pi, wait, wake, wake_op,
+    Doorbell, ParkService, EAGAIN, EDEADLK, EINVAL, ENOSYS, EPERM, ETIMEDOUT, MATCH_ANY,
 };
 use super::test_deadline::bounded_test;
 
@@ -15,6 +15,38 @@ fn address_of(cell: &AtomicU32) -> usize {
 
 fn after(milliseconds: i64) -> Deadline {
     Deadline::after_ns(1, milliseconds * 1_000_000)
+}
+
+struct CountingService {
+    doorbell: Arc<Doorbell>,
+    served: AtomicUsize,
+}
+
+impl ParkService for CountingService {
+    fn doorbell(&self) -> Option<Arc<Doorbell>> {
+        Some(self.doorbell.clone())
+    }
+
+    fn serve(&self, _stop: &dyn Fn() -> bool) {
+        self.served.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+bounded_test! {
+    fn futex_waiter_that_is_already_woken_returns_before_the_park_service_runs() {
+        // cite: bionic bionic_futex.cpp#FutexWithTimeout
+        let service = CountingService {
+            doorbell: Arc::new(Doorbell::default()),
+            served: AtomicUsize::new(0),
+        };
+
+        assert!(park_woken_waiter(&service));
+        assert_eq!(
+            service.served.load(Ordering::SeqCst),
+            0,
+            "FUTEX_WAIT returns to its own thread once woken, so queued attached thread work waits for the next park"
+        );
+    }
 }
 
 bounded_test! {

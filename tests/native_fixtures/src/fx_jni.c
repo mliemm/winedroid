@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <string.h>
@@ -166,4 +167,90 @@ void Java_fx_Native_bumpPinnedAndRelease(JNIEnv *env, jclass type, jbyteArray da
     pinned_bytes[0] = (jbyte)(pinned_bytes[0] + 1);
     (*env)->ReleaseByteArrayElements(env, data, pinned_bytes, 0);
     pinned_bytes = NULL;
+}
+
+static JavaVM *attach_vm;
+static jclass attach_type;
+static const char *attach_name;
+static jint attach_result;
+static pthread_t attach_thread;
+
+static void *attached_main(void *argument)
+{
+    JavaVM *vm = attach_vm;
+    JNIEnv *env = NULL;
+    JNIEnv *current = NULL;
+    JavaVMAttachArgs args = {JNI_VERSION_1_6, attach_name, NULL};
+    jint before = (*vm)->GetEnv(vm, (void **)&current, JNI_VERSION_1_6);
+    jint attached = (*vm)->AttachCurrentThread(vm, &env, attach_name == NULL ? NULL : &args);
+    jint during;
+    jint detached;
+    jint after;
+    jint flags = 0;
+    jmethodID record;
+    if (attached != JNI_OK) {
+        attach_result = -1;
+        return NULL;
+    }
+    record = (*env)->GetStaticMethodID(env, attach_type, "recordCurrentThread", "()V");
+    if (record != NULL) {
+        call_static_void(env, attach_type, record);
+    }
+    if ((*env)->GetFieldID(env, attach_type, "counter", "I") == NULL) {
+        flags += 100000;
+    }
+    during = (*vm)->GetEnv(vm, (void **)&current, JNI_VERSION_1_6);
+    if (current != env) {
+        flags += 200000;
+    }
+    detached = (*vm)->DetachCurrentThread(vm);
+    after = (*vm)->GetEnv(vm, (void **)&current, JNI_VERSION_1_6);
+    attach_result = flags - 10000 * before - 1000 * attached - 100 * during - 10 * detached - after;
+    return NULL;
+}
+
+jint Java_fx_Native_startAttached(JNIEnv *env, jclass type, jstring name)
+{
+    attach_name = NULL;
+    if (name != NULL) {
+        attach_name = (*env)->GetStringUTFChars(env, name, NULL);
+    }
+    if ((*env)->GetJavaVM(env, &attach_vm) != JNI_OK) {
+        return -1;
+    }
+    attach_type = (jclass)(*env)->NewGlobalRef(env, type);
+    attach_result = -2;
+    return pthread_create(&attach_thread, NULL, attached_main, NULL);
+}
+
+jint Java_fx_Native_joinAttached(JNIEnv *env, jclass type, jstring name)
+{
+    pthread_join(attach_thread, NULL);
+    (*env)->DeleteGlobalRef(env, attach_type);
+    if (name != NULL) {
+        (*env)->ReleaseStringUTFChars(env, name, attach_name);
+    }
+    return attach_result;
+}
+
+jint Java_fx_Native_attachInsideNative(JNIEnv *env, jclass type)
+{
+    JavaVM *vm = NULL;
+    JNIEnv *attached = NULL;
+    if ((*env)->GetJavaVM(env, &vm) != JNI_OK) {
+        return -1;
+    }
+    if ((*vm)->AttachCurrentThread(vm, &attached, NULL) != JNI_OK) {
+        return -2;
+    }
+    return attached == env;
+}
+
+jint Java_fx_Native_detachInsideNative(JNIEnv *env, jclass type)
+{
+    JavaVM *vm = NULL;
+    if ((*env)->GetJavaVM(env, &vm) != JNI_OK) {
+        return -1;
+    }
+    return (*vm)->DetachCurrentThread(vm);
 }

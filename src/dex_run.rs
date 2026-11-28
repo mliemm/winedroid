@@ -58,6 +58,7 @@ mod jni;
 mod method_filters;
 mod missing_support;
 mod model;
+mod monitor;
 mod proxy;
 mod reflection;
 mod runtime;
@@ -92,6 +93,7 @@ const DEX_ACC_STATIC: u32 = 0x0008;
 const DEX_ACC_VOLATILE: u32 = 0x0040;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const DEX_ACC_NATIVE: u32 = 0x0100;
+const DEX_ACC_SYNCHRONIZED: u32 = 0x0020;
 const JAVA_ACC_PUBLIC: u32 = 0x0001;
 const JAVA_ACC_PRIVATE: u32 = 0x0002;
 const JAVA_ACC_PROTECTED: u32 = 0x0004;
@@ -227,6 +229,14 @@ fn activity_receiver_argument(initial_arguments: &Option<Vec<DexValue>>) -> Resu
 }
 
 impl DexActivityRuntime {
+    pub fn set_attached_thread_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.program.set_attached_thread_waker(waker);
+    }
+
+    pub fn serve_attached_threads(&self) {
+        self.program.serve_attached_threads(0, &|| false);
+    }
+
     pub fn activity_start(&self) -> DexActivityStart {
         let active = self.program.active_activity_start();
 
@@ -2966,7 +2976,22 @@ impl DexProgram {
     // cite: art monitor.cc#Wait
     fn object_wait(&self, invocation: &DexInvocation, depth: usize) -> Result<Option<DexValue>> {
         let (timeout_millis, nanos) = object_wait_timeout(invocation)?;
+        let receiver = invocation.arguments[0].clone();
+        let held = self.monitor_release(&receiver, u32::MAX);
+        let result = self.object_wait_released(invocation, timeout_millis, nanos, depth);
+        self.monitor_restore(&receiver, held);
+        result
+    }
 
+    // cite: libcore Object.java#wait
+    // cite: art monitor.cc#Wait
+    fn object_wait_released(
+        &self,
+        invocation: &DexInvocation,
+        timeout_millis: i64,
+        nanos: i32,
+        depth: usize,
+    ) -> Result<Option<DexValue>> {
         if timeout_millis < 0 {
             return Ok(Some(self.allocate_generated_exception(
                 DexGeneratedException {
@@ -3002,6 +3027,10 @@ impl DexProgram {
             return Ok(None);
         }
 
+        if self.wait_for_attached_thread(depth) > 0 {
+            return Ok(None);
+        }
+
         Err(WinedroidError::new(format!(
             "Object.wait would block forever: no runnable guest thread\nreceiver: {}\ncurrent thread: {}",
             invocation.arguments[0],
@@ -3031,6 +3060,7 @@ impl DexProgram {
         }
 
         ran += self.deliver_file_observer_events(depth)?;
+        ran += self.serve_attached_threads(depth, &|| false);
 
         Ok(ran)
     }
@@ -11087,6 +11117,15 @@ impl DexInvocationHandler for DexRunInvocationHandler<'_> {
         Ok(DexValue::Reference(std::rc::Rc::from(format!(
             "Ljava/lang/Class;:{descriptor}"
         ))))
+    }
+
+    fn monitor_enter(&mut self, object: &DexValue) -> Result<()> {
+        self.program.monitor_enter(object)
+    }
+
+    fn monitor_exit(&mut self, object: &DexValue) -> Result<()> {
+        self.program.monitor_exit(object);
+        Ok(())
     }
 
     fn allocate_object(&mut self, instance: DexNewInstance) -> Result<DexNewInstanceResult> {

@@ -128,6 +128,7 @@ enum ActivityRuntimeCommand {
     PreferenceSnapshot {
         response: mpsc::Sender<Result<Vec<dex_run::DexPreferenceSnapshot>>>,
     },
+    ServeAttachedThreads,
     Shutdown,
 }
 
@@ -147,6 +148,7 @@ impl ActivityRuntimeWorker {
         let shared_storage_dir = shared_storage_dir.map(Path::to_path_buf);
         let (command_sender, command_receiver) = mpsc::channel();
         let (ready_sender, ready_receiver) = mpsc::channel();
+        let waker_sender = command_sender.clone();
 
         let thread = thread::Builder::new()
             .name("winedroid-dex-runtime".to_owned())
@@ -166,6 +168,9 @@ impl ActivityRuntimeWorker {
 
                 match runtime {
                     Ok(runtime) => {
+                        runtime.set_attached_thread_waker(std::sync::Arc::new(move || {
+                            let _ = waker_sender.send(ActivityRuntimeCommand::ServeAttachedThreads);
+                        }));
                         let _ = ready_sender.send(Ok(()));
                         run_activity_runtime_worker(runtime, command_receiver);
                     }
@@ -548,6 +553,7 @@ fn run_activity_runtime_worker(
     runtime: dex_run::DexActivityRuntime,
     commands: mpsc::Receiver<ActivityRuntimeCommand>,
 ) {
+    runtime.serve_attached_threads();
     while let Ok(command) = commands.recv() {
         match command {
             ActivityRuntimeCommand::ActivityStart { response } => {
@@ -714,6 +720,7 @@ fn run_activity_runtime_worker(
             ActivityRuntimeCommand::PreferenceSnapshot { response } => {
                 send_activity_runtime_response(response, Ok(runtime.preference_snapshot()));
             }
+            ActivityRuntimeCommand::ServeAttachedThreads => runtime.serve_attached_threads(),
             ActivityRuntimeCommand::Shutdown => return,
         }
     }

@@ -666,6 +666,51 @@ impl DexProgram {
             return Some(DexExecutionResult::Value(value));
         }
 
+        // cite: libcore Appendable.java#append
+        if method.class_descriptor == "Ljava/lang/Appendable;" && method.name == "append" {
+            let invocation = invocation?;
+            let receiver = invocation.arguments.first()?;
+            match method.proto.descriptor().as_str() {
+                "(Ljava/lang/CharSequence;)Ljava/lang/Appendable;" => {
+                    if self.value_matches_type(receiver, "Ljava/lang/StringBuilder;") {
+                        let value = self.append_string_builder_char_sequence(invocation)?;
+
+                        return Some(DexExecutionResult::Value(value));
+                    }
+                    if self.value_matches_type(receiver, "Ljava/io/StringWriter;") {
+                        let value = self.append_string_writer(invocation)?;
+
+                        return Some(DexExecutionResult::Value(value));
+                    }
+                }
+                "(Ljava/lang/CharSequence;II)Ljava/lang/Appendable;" => {
+                    if self.value_matches_type(receiver, "Ljava/lang/StringBuilder;") {
+                        let value = self.append_string_builder_char_sequence_range(invocation)?;
+
+                        return Some(DexExecutionResult::Value(value));
+                    }
+                    if self.value_matches_type(receiver, "Ljava/io/StringWriter;") {
+                        let value = self.append_string_writer_range(invocation)?;
+
+                        return Some(DexExecutionResult::Value(value));
+                    }
+                }
+                "(C)Ljava/lang/Appendable;" => {
+                    if self.value_matches_type(receiver, "Ljava/lang/StringBuilder;") {
+                        let value = self.append_string_builder_char(invocation)?;
+
+                        return Some(DexExecutionResult::Value(value));
+                    }
+                    if self.value_matches_type(receiver, "Ljava/io/StringWriter;") {
+                        let value = self.append_string_writer_char(invocation)?;
+
+                        return Some(DexExecutionResult::Value(value));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if method.class_descriptor == "Ljava/lang/StringBuilder;"
             && method.name == "append"
             && matches!(

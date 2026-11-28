@@ -2736,3 +2736,57 @@ fn libcore_string_builder_append_double_uses_java_double_text() {
         "0.51.0E10-0.0"
     );
 }
+
+// cite: libcore Appendable.java#append
+#[test]
+fn builtin_appendable_append_dispatches_to_string_builder() {
+    let program = DexProgram::new(Vec::new());
+    let constructor = DexMethodId {
+        class_descriptor: "Ljava/lang/StringBuilder;".to_owned(),
+        name: "<init>".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "V".to_owned(),
+            return_type: "V".to_owned(),
+            parameters: Vec::new(),
+        },
+    };
+    let append = DexMethodId {
+        class_descriptor: "Ljava/lang/Appendable;".to_owned(),
+        name: "append".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "LL".to_owned(),
+            return_type: "Ljava/lang/Appendable;".to_owned(),
+            parameters: vec!["Ljava/lang/CharSequence;".to_owned()],
+        },
+    };
+    let to_string = DexMethodId {
+        class_descriptor: "Ljava/lang/StringBuilder;".to_owned(),
+        name: "toString".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "L".to_owned(),
+            return_type: "Ljava/lang/String;".to_owned(),
+            parameters: Vec::new(),
+        },
+    };
+    let builder = program.allocate_object("Ljava/lang/StringBuilder;".to_owned());
+    assert_eq!(
+        program.invoke_builtin_method(&constructor, Some(&test_invocation(vec![builder.clone()]))),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        program.invoke_builtin_method(
+            &append,
+            Some(&test_invocation(vec![
+                builder.clone(),
+                DexValue::String(std::rc::Rc::from("ab"))
+            ]))
+        ),
+        Some(DexExecutionResult::Value(builder.clone()))
+    );
+    assert_eq!(
+        program.invoke_builtin_method(&to_string, Some(&test_invocation(vec![builder]))),
+        Some(DexExecutionResult::Value(DexValue::String(
+            std::rc::Rc::from("ab")
+        )))
+    );
+}

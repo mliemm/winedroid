@@ -3641,6 +3641,59 @@ impl DexProgram {
         self.push_string_writer_text(&invocation.arguments[0], &slice)
     }
 
+    // cite: libcore StringWriter.java#write
+    pub(super) fn write_string_writer_char_array_range(
+        &self,
+        invocation: &DexInvocation,
+    ) -> Option<()> {
+        if invocation.arguments.len() != 4 {
+            return None;
+        }
+        let array_key = map_identity_key(&invocation.arguments[1]);
+        let DexValue::Int(offset) = invocation.arguments[2] else {
+            return None;
+        };
+        let DexValue::Int(length) = invocation.arguments[3] else {
+            return None;
+        };
+        let offset = usize::try_from(offset).ok()?;
+        let length = usize::try_from(length).ok()?;
+        let values = self.runtime.borrow().array_entries.get(&array_key)?.clone();
+        if offset > values.len() || length > values.len() - offset {
+            return None;
+        }
+        let units: Vec<u16> = values[offset..offset + length]
+            .iter()
+            .map(|value| match value {
+                DexValue::Int(value) => u16::try_from(*value).ok(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let text = String::from_utf16_lossy(&units);
+
+        self.push_string_writer_text(&invocation.arguments[0], &text)
+    }
+
+    pub(super) fn write_string_writer_char_array(&self, invocation: &DexInvocation) -> Option<()> {
+        if invocation.arguments.len() != 2 {
+            return None;
+        }
+        let array_key = map_identity_key(&invocation.arguments[1]);
+        let length = self.runtime.borrow().array_entries.get(&array_key)?.len();
+        let length = i32::try_from(length).ok()?;
+        let range = DexInvocation {
+            arguments: smallvec::smallvec![
+                invocation.arguments[0].clone(),
+                invocation.arguments[1].clone(),
+                DexValue::Int(0),
+                DexValue::Int(length)
+            ],
+            ..invocation.clone()
+        };
+
+        self.write_string_writer_char_array_range(&range)
+    }
+
     pub(super) fn write_string_writer_char(&self, invocation: &DexInvocation) -> Option<()> {
         if invocation.arguments.len() != 2 {
             return None;

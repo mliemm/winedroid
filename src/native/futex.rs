@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::bionic::abs_timeout::Deadline;
 use super::bionic::setjmp;
@@ -21,6 +21,7 @@ pub const TID_MASK: u32 = 0x3FFF_FFFF;
 const BUCKETS: usize = 256;
 const MACH_ABSOLUTE_TIME_CLOCK: u32 = 32;
 const LONGEST_PARK_NS: i64 = 1 << 40;
+const RUNG: u32 = 2;
 
 extern "C" {
     fn os_sync_wait_on_address(address: *mut c_void, value: u64, size: usize, flags: u32) -> i32;
@@ -76,10 +77,87 @@ fn interrupted_by_signal() -> bool {
     signal_state::pending() != 0 && signal_state::pending() & !signal_state::mask() != 0
 }
 
+pub trait ParkService: Sync {
+    fn doorbell(&self) -> Option<Arc<Doorbell>>;
+    fn serve(&self, stop: &dyn Fn() -> bool);
+}
+
+static PARK_SERVICE: OnceLock<&'static dyn ParkService> = OnceLock::new();
+
+pub fn install_park_service(service: &'static dyn ParkService) {
+    let _ = PARK_SERVICE.set(service);
+}
+
+pub struct Doorbell {
+    parked: Mutex<usize>,
+}
+
+impl Default for Doorbell {
+    fn default() -> Self {
+        Self {
+            parked: Mutex::new(0),
+        }
+    }
+}
+
+impl Doorbell {
+    pub fn ring(&self) {
+        let parked = self.lock();
+        if *parked != 0
+            && word(*parked)
+                .compare_exchange(0, RUNG, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            unsafe { os_sync_wake_by_address_any(*parked as *mut c_void, 4, 0) };
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, usize> {
+        self.parked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct Hung {
+    doorbell: Arc<Doorbell>,
+    previous: usize,
+}
+
+impl Hung {
+    fn new(doorbell: Arc<Doorbell>, flag: usize) -> Self {
+        let previous = std::mem::replace(&mut *doorbell.lock(), flag);
+        Self { doorbell, previous }
+    }
+}
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        *self.doorbell.lock() = self.previous;
+    }
+}
+
 fn park(waiter: &Waiter, deadline: Option<Deadline>) -> Parked {
+    park_serving(waiter, deadline, PARK_SERVICE.get().copied())
+}
+
+fn park_serving(
+    waiter: &Waiter,
+    deadline: Option<Deadline>,
+    service: Option<&dyn ParkService>,
+) -> Parked {
     let flag = &waiter.woken as *const AtomicU32 as *mut c_void;
+    let service =
+        service.and_then(|service| Some((service, Hung::new(service.doorbell()?, flag as usize))));
+    let woken = || waiter.woken.load(Ordering::Acquire) == 1;
     loop {
-        if waiter.woken.load(Ordering::Acquire) == 1 {
+        if let Some((service, _)) = &service {
+            if !woken() {
+                let _ = waiter
+                    .woken
+                    .compare_exchange(RUNG, 0, Ordering::AcqRel, Ordering::Acquire);
+                service.serve(&woken);
+            }
+        }
+        if woken() {
             return Parked::Woken;
         }
         if interrupted_by_signal() {
@@ -410,4 +488,14 @@ pub(super) fn queued_at(address: usize) -> usize {
                 .count()
         })
         .sum()
+}
+
+#[cfg(test)]
+pub(super) fn park_woken_waiter(service: &dyn ParkService) -> bool {
+    let waiter = Waiter {
+        address: AtomicUsize::new(0),
+        bitset: MATCH_ANY,
+        woken: AtomicU32::new(1),
+    };
+    matches!(park_serving(&waiter, None, Some(service)), Parked::Woken)
 }

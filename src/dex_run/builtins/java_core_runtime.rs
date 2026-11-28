@@ -1911,10 +1911,52 @@ impl DexProgram {
         {
             let invocation = invocation?;
             thread_reference(invocation)?;
+            let thread_key = map_identity_key(&invocation.arguments[0]);
+            let stored = self
+                .runtime
+                .borrow()
+                .uncaught_exception_handlers
+                .get(&thread_key)
+                .cloned();
 
             return Some(DexExecutionResult::Value(
-                thread_uncaught_exception_handler(),
+                stored.unwrap_or_else(thread_uncaught_exception_handler),
             ));
+        }
+
+        if method.class_descriptor == "Ljava/lang/Thread;"
+            && method.name == "setUncaughtExceptionHandler"
+            && method
+                .proto
+                .descriptor_is("(Ljava/lang/Thread$UncaughtExceptionHandler;)V")
+        {
+            // cite: libcore Thread.java#setUncaughtExceptionHandler, uncaughtExceptionHandler
+            let invocation = invocation?;
+            let [thread, handler] = invocation.arguments.as_slice() else {
+                return None;
+            };
+            if !dex_value_is_object_like(thread) {
+                return None;
+            }
+            if !matches!(handler, DexValue::Null | DexValue::Int(0))
+                && !dex_value_is_object_like(handler)
+            {
+                return None;
+            }
+            let thread_key = map_identity_key(thread);
+            let mut runtime = self.runtime.borrow_mut();
+            match handler {
+                DexValue::Null | DexValue::Int(0) => {
+                    runtime.uncaught_exception_handlers.remove(&thread_key);
+                }
+                handler => {
+                    runtime
+                        .uncaught_exception_handlers
+                        .insert(thread_key, handler.clone());
+                }
+            }
+
+            return Some(DexExecutionResult::Void);
         }
 
         if method.class_descriptor == "Ljava/lang/Thread;"
@@ -2660,6 +2702,34 @@ impl DexProgram {
             }
             _ => None,
         }
+    }
+
+    pub(in crate::dex_run) fn attached_thread_peer(
+        &self,
+        name: Option<String>,
+        group: Option<DexValue>,
+    ) -> (DexValue, String) {
+        // cite: libcore Thread.java#Thread, nextThreadNum, isAlive, nativePeer
+        // cite: art thread.cc#CreatePeer
+        let thread = self.allocate_object("Ljava/lang/Thread;".to_owned());
+        self.write_stored_instance_field(&thread, &thread_started_field(), DexValue::Int(1));
+        let name = name.unwrap_or_else(|| {
+            let mut runtime = self.runtime.borrow_mut();
+            let number = runtime.next_thread_number;
+            runtime.next_thread_number += 1;
+            format!("Thread-{number}")
+        });
+        self.write_stored_instance_field(
+            &thread,
+            &thread_group_field(),
+            group.unwrap_or_else(thread_main_group),
+        );
+        self.write_stored_instance_field(
+            &thread,
+            &thread_name_field(),
+            DexValue::String(std::rc::Rc::from(name.as_str())),
+        );
+        (thread, name)
     }
 
     pub(in crate::dex_run) fn thread_start(&self, invocation: &DexInvocation) -> Option<()> {

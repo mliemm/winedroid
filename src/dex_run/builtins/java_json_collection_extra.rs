@@ -170,6 +170,19 @@ impl DexProgram {
             return Some(DexExecutionResult::Value(object));
         }
 
+        // cite: libcore JSONObject.java#remove
+        if method.class_descriptor == "Lorg/json/JSONObject;"
+            && method.name == "remove"
+            && method
+                .proto
+                .descriptor_is("(Ljava/lang/String;)Ljava/lang/Object;")
+        {
+            let invocation = invocation?;
+            let value = self.json_object_remove(invocation)?;
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
         if method.class_descriptor == "Lorg/json/JSONObject;"
             && method.name == "length"
             && method.proto.descriptor_is("()I")
@@ -702,6 +715,64 @@ impl DexProgram {
             });
         }
 
+        // cite: libcore LinkedList.java#getFirst, getLast, peekFirst, peekLast, pollFirst, pollLast, removeFirst, removeLast
+        if method.class_descriptor == "Ljava/util/LinkedList;"
+            && matches!(
+                (method.name.as_str(), method.proto.descriptor().as_str()),
+                (
+                    "getFirst"
+                        | "getLast"
+                        | "peekFirst"
+                        | "peekLast"
+                        | "pollFirst"
+                        | "pollLast"
+                        | "removeFirst"
+                        | "removeLast",
+                    "()Ljava/lang/Object;"
+                )
+            )
+        {
+            let invocation = invocation?;
+            let list = invocation.arguments.first()?;
+            let list_key = map_identity_key(list);
+            let from_front = matches!(
+                method.name.as_str(),
+                "getFirst" | "peekFirst" | "pollFirst" | "removeFirst"
+            );
+            let removes = matches!(
+                method.name.as_str(),
+                "pollFirst" | "pollLast" | "removeFirst" | "removeLast"
+            );
+            let allows_empty = matches!(
+                method.name.as_str(),
+                "peekFirst" | "peekLast" | "pollFirst" | "pollLast"
+            );
+            let value = {
+                let mut runtime = self.runtime.borrow_mut();
+                let values = runtime.list_entries.entry(list_key).or_default();
+                if values.is_empty() {
+                    allows_empty.then_some(DexValue::Null)
+                } else if removes {
+                    Some(if from_front {
+                        values.remove(0)
+                    } else {
+                        values.pop().unwrap_or(DexValue::Null)
+                    })
+                } else if from_front {
+                    values.first().cloned()
+                } else {
+                    values.last().cloned()
+                }
+            };
+
+            return Some(match value {
+                Some(value) => DexExecutionResult::Value(value),
+                None => DexExecutionResult::Throw(
+                    self.allocate_object("Ljava/util/NoSuchElementException;".to_owned()),
+                ),
+            });
+        }
+
         if method.class_descriptor == "Ljava/util/ArrayList;"
             && method.name == "add"
             && method.proto.descriptor_is("(ILjava/lang/Object;)V")
@@ -758,6 +829,33 @@ impl DexProgram {
             let value = self.list_iterator(invocation)?;
 
             return Some(DexExecutionResult::Value(value));
+        }
+
+        // cite: libcore CopyOnWriteArrayList.java#get, elementAt
+        if method.class_descriptor == "Ljava/util/concurrent/CopyOnWriteArrayList;"
+            && method.name == "get"
+            && method.proto.descriptor_is("(I)Ljava/lang/Object;")
+        {
+            let invocation = invocation?;
+            let [list, DexValue::Int(index)] = invocation.arguments.as_slice() else {
+                return None;
+            };
+            if !dex_value_is_object_like(list) {
+                return None;
+            }
+            let value = usize::try_from(*index).ok().and_then(|index| {
+                self.runtime
+                    .borrow()
+                    .list_entries
+                    .get(&map_identity_key(list))
+                    .and_then(|values| values.get(index).cloned())
+            });
+            return Some(match value {
+                Some(value) => DexExecutionResult::Value(value),
+                None => DexExecutionResult::Throw(
+                    self.allocate_object("Ljava/lang/ArrayIndexOutOfBoundsException;".to_owned()),
+                ),
+            });
         }
 
         if method.class_descriptor == "Ljava/util/ArrayList;"

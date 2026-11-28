@@ -721,3 +721,44 @@ fn libcore_random_next_double_matches_seed_zero_sequence() {
         )))
     );
 }
+
+// cite: libcore ThreadLocalRandom.java#nextInt, internalNextInt
+#[test]
+fn builtin_thread_local_random_next_int_respects_range() {
+    let program = DexProgram::new(Vec::new());
+    let method = DexMethodId {
+        class_descriptor: "Ljava/util/concurrent/ThreadLocalRandom;".to_owned(),
+        name: "nextInt".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "III".to_owned(),
+            return_type: "I".to_owned(),
+            parameters: vec!["I".to_owned(), "I".to_owned()],
+        },
+    };
+    let receiver = DexValue::Reference(std::rc::Rc::from("Ljava/util/Random;.bootstrap"));
+
+    for _ in 0..16 {
+        let Some(DexExecutionResult::Int(value)) = program.invoke_builtin_method(
+            &method,
+            Some(&test_invocation(vec![
+                receiver.clone(),
+                DexValue::Int(10),
+                DexValue::Int(20),
+            ])),
+        ) else {
+            panic!("nextInt(origin, bound) should return an int");
+        };
+        assert!((10..20).contains(&value));
+    }
+    assert!(matches!(
+        program.invoke_builtin_method(
+            &method,
+            Some(&test_invocation(vec![
+                receiver,
+                DexValue::Int(5),
+                DexValue::Int(5)
+            ]))
+        ),
+        Some(DexExecutionResult::Throw(_))
+    ));
+}
