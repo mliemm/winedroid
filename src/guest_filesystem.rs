@@ -803,6 +803,32 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        let output = std::process::Command::new("cmd")
+            .arg("/c")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .output()
+            .expect("mklink should run");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn application_info_code_paths_allow_reads_and_refuse_writes() {
         // cite: frameworks-base ApplicationInfo.java#sourceDir, nativeLibraryDir
@@ -1072,14 +1098,12 @@ mod tests {
             .is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn capability_operations_reject_every_existing_symbolic_link_component() {
         let fixture = Fixture::new("symlink");
         let outside = fixture.root.join("outside");
         fs::create_dir_all(&outside).expect("outside directory should exist");
-        std::os::unix::fs::symlink(&outside, fixture.private.join("escape"))
-            .expect("test symlink should be created");
+        link_directory(&outside, &fixture.private.join("escape"));
         let filesystem = fixture.filesystem();
 
         let direct = resolve_read(
@@ -1098,7 +1122,6 @@ mod tests {
         assert!(before_parent.open_read().is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn mount_capability_survives_visible_root_replacement() {
         let fixture = Fixture::new("replaced_root");
@@ -1109,8 +1132,7 @@ mod tests {
         let moved = fixture.root.join("original-private");
 
         fs::rename(&fixture.private, &moved).expect("private root should move");
-        std::os::unix::fs::symlink(&outside, &fixture.private)
-            .expect("replacement symlink should be created");
+        link_directory(&outside, &fixture.private);
         let resolved = filesystem
             .resolve(
                 "/data/user/0/com.example/files/value",
@@ -1126,15 +1148,13 @@ mod tests {
         assert!(!outside.join("files/value").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolver_rejects_a_symbolic_link_used_as_a_mount_root() {
         let fixture = Fixture::new("root_symlink");
         let outside = fixture.root.join("outside-private");
         fs::remove_dir_all(&fixture.private).expect("private root should be removable");
         fs::create_dir_all(&outside).expect("outside root should exist");
-        std::os::unix::fs::symlink(&outside, &fixture.private)
-            .expect("test root symlink should be created");
+        link_directory(&outside, &fixture.private);
 
         assert!(GuestFilesystem::new(
             "com.example",
@@ -1145,15 +1165,13 @@ mod tests {
         .is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolver_rejects_a_symbolic_link_used_as_the_device_mount_root() {
         let fixture = Fixture::new("device_root_symlink");
         let outside = fixture.root.join("outside-device-private");
         fs::remove_dir_all(&fixture.device_private).expect("device root should be removable");
         fs::create_dir_all(&outside).expect("outside root should exist");
-        std::os::unix::fs::symlink(&outside, &fixture.device_private)
-            .expect("test device root symlink should be created");
+        link_directory(&outside, &fixture.device_private);
 
         assert!(GuestFilesystem::new(
             "com.example",
@@ -1164,7 +1182,6 @@ mod tests {
         .is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolver_rejects_a_symbolic_link_used_as_the_app_directory() {
         let fixture = Fixture::new("app_symlink");
@@ -1175,8 +1192,7 @@ mod tests {
             .expect("private root should have an app parent");
         fs::remove_dir_all(linked_app).expect("app directory should be removable");
         fs::create_dir_all(real_app.join("data")).expect("real app data should exist");
-        std::os::unix::fs::symlink(&real_app, linked_app)
-            .expect("test app symlink should be created");
+        link_directory(&real_app, linked_app);
 
         assert!(GuestFilesystem::new(
             "com.example",
@@ -1187,7 +1203,6 @@ mod tests {
         .is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolver_rejects_a_symbolic_link_used_as_the_apps_directory() {
         let fixture = Fixture::new("apps_symlink");
@@ -1196,8 +1211,7 @@ mod tests {
         fs::remove_dir_all(&apps).expect("apps directory should be removable");
         fs::create_dir_all(outside_apps.join("com.example/data"))
             .expect("outside app data should exist");
-        std::os::unix::fs::symlink(&outside_apps, &apps)
-            .expect("test apps symlink should be created");
+        link_directory(&outside_apps, &apps);
 
         assert!(GuestFilesystem::new(
             "com.example",

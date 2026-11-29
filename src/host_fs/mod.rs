@@ -90,6 +90,11 @@ const LEAF_SEPARATORS: &[u8] = b"/\\";
 #[cfg(not(windows))]
 const LEAF_SEPARATORS: &[u8] = b"/";
 
+#[cfg(windows)]
+const LEAF_STREAM_SEPARATORS: &[u8] = b":";
+#[cfg(not(windows))]
+const LEAF_STREAM_SEPARATORS: &[u8] = b"";
+
 pub fn validate_leaf(name: &CStr) -> io::Result<()> {
     let bytes = name.to_bytes();
     if bytes.is_empty()
@@ -99,6 +104,15 @@ pub fn validate_leaf(name: &CStr) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "directory capability requires one relative path component",
+        ));
+    }
+    if bytes
+        .iter()
+        .any(|byte| LEAF_STREAM_SEPARATORS.contains(byte))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory capability refuses a colon because Windows reads it as an alternate data stream",
         ));
     }
     Ok(())

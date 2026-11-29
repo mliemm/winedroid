@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::*;
@@ -8,6 +8,42 @@ use crate::external_storage::{
     ExternalStoragePolicy, ExternalStorageRuntimeAccess, READ_EXTERNAL_STORAGE,
     WRITE_EXTERNAL_STORAGE,
 };
+
+#[cfg(unix)]
+fn link_directory(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+}
+
+#[cfg(windows)]
+fn link_directory(target: &Path, link: &Path) {
+    use std::os::windows::process::CommandExt;
+
+    let output = std::process::Command::new("cmd")
+        .arg("/c")
+        .raw_arg(format!(
+            "mklink /J \"{}\" \"{}\"",
+            link.display(),
+            target.display()
+        ))
+        .output()
+        .expect("mklink should run");
+    assert!(
+        output.status.success(),
+        "junction creation failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn link_file(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+}
+
+#[cfg(windows)]
+fn link_file(target: &Path, link: &Path) {
+    std::os::windows::fs::symlink_file(target, link).expect("test file symlink should be created");
+}
 
 #[test]
 fn libcore_file_parent_child_constructor_appends_an_absolute_child() {
@@ -995,7 +1031,6 @@ fn android_external_privacy_ancestor_cannot_be_renamed() {
     assert!(!fixture.shared.join("moved").exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn guest_filesystem_boundary_blocks_host_and_symlink_entrypoints() {
     let fixture = GuestIoFixture::new("boundary");
@@ -1004,8 +1039,7 @@ fn guest_filesystem_boundary_blocks_host_and_symlink_entrypoints() {
     let secret = outside.join("secret.txt");
     fs::write(&secret, b"unchanged").expect("outside file should exist");
     fs::create_dir_all(fixture.private.join("files")).expect("guest files directory should exist");
-    std::os::unix::fs::symlink(&outside, fixture.private.join("files/escape"))
-        .expect("test symlink should exist");
+    link_directory(&outside, &fixture.private.join("files/escape"));
     let source = fixture.private.join("files/source.txt");
     fs::write(&source, b"source").expect("rename source should exist");
     let program = fixture.program();
@@ -3798,11 +3832,9 @@ fn libcore_file_input_stream_and_its_channel_share_one_file_position() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn libcore_file_set_read_only_never_changes_a_symlink_target() {
     // cite: libcore UnixFileSystem_md.c#Java_java_io_UnixFileSystem_setReadOnly0
-    use std::os::unix::fs::PermissionsExt;
     let fixture = GuestIoFixture::new("set_read_only_symlink");
     let program = fixture.program();
     let directory = fixture.private.join("files");
@@ -3810,8 +3842,12 @@ fn libcore_file_set_read_only_never_changes_a_symlink_target() {
     let outside = fixture.shared.join("outside.txt");
     fs::create_dir_all(outside.parent().unwrap()).expect("outside parent");
     fs::write(&outside, b"host").expect("outside file");
-    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).expect("outside mode");
-    std::os::unix::fs::symlink(&outside, directory.join("link")).expect("symlink");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).expect("outside mode");
+    }
+    link_file(&outside, &directory.join("link"));
     let set_read_only = java_io_method("Ljava/io/File;", "setReadOnly", "Z", &[]);
 
     assert_eq!(
@@ -3822,10 +3858,16 @@ fn libcore_file_set_read_only_never_changes_a_symlink_target() {
         ),
         DexExecutionResult::Int(0)
     );
-    assert_eq!(
-        fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
-        0o644
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+    #[cfg(windows)]
+    assert!(!fs::metadata(&outside).unwrap().permissions().readonly());
 }
 
 #[test]

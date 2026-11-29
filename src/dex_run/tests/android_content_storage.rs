@@ -981,7 +981,6 @@ fn sqlite_open_helper_uses_its_context_storage_domain() {
     fs::remove_dir_all(app_dir).ok();
 }
 
-#[cfg(unix)]
 #[test]
 fn sqlite_guest_vfs_uses_the_held_private_root_after_visible_replacement() {
     // cite: frameworks-base SQLiteOpenHelper.java#getDatabaseLocked
@@ -1008,8 +1007,7 @@ fn sqlite_guest_vfs_uses_the_held_private_root_after_visible_replacement() {
     let outside = app_dir.join("outside-data");
     fs::create_dir_all(outside.join("databases")).expect("outside database dir should exist");
     fs::rename(&data_dir, &moved).expect("credential root should move");
-    std::os::unix::fs::symlink(&outside, &data_dir)
-        .expect("replacement credential root symlink should be created");
+    link_directory(&outside, &data_dir);
 
     assert_eq!(
         program.sqlite_execute_database_sql(
@@ -2230,6 +2228,32 @@ fn test_app_data_dir(name: &str) -> PathBuf {
     fs::create_dir_all(&dir).expect("test app data dir should be created");
 
     dir
+}
+
+#[cfg(unix)]
+fn link_directory(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+}
+
+#[cfg(windows)]
+fn link_directory(target: &Path, link: &Path) {
+    use std::os::windows::process::CommandExt;
+
+    let output = std::process::Command::new("cmd")
+        .arg("/c")
+        .raw_arg(format!(
+            "mklink /J \"{}\" \"{}\"",
+            link.display(),
+            target.display()
+        ))
+        .output()
+        .expect("mklink should run");
+    assert!(
+        output.status.success(),
+        "junction creation failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

@@ -90,6 +90,17 @@ fn art_slot_parser_reports_a_swapped_pair() {
 }
 
 #[test]
+fn art_slot_parser_reads_a_crlf_checkout_the_same_as_an_lf_one() {
+    let reference = "x gJniNativeInterface = {\n nullptr,\n JNIImpl::A,\n JNIImpl::B,\n};\nstatic jint A(JNIEnv* env) {}\nstatic jint B(JNIEnv*, jclass) {}\n";
+    let crlf = reference.replace('\n', "\r\n");
+
+    assert_eq!(
+        art_slots(reference, "gJniNativeInterface = {", "JNIImpl::"),
+        art_slots(&crlf, "gJniNativeInterface = {", "JNIImpl::")
+    );
+}
+
+#[test]
 fn art_slot_parser_reports_a_changed_parameter_type_and_ignores_parameter_names() {
     let reference = "x gJniNativeInterface = {\n nullptr,\n JNIImpl::A,\n};\nstatic jint A(JNIEnv* env, jclass, const char* name) {}";
     let same = "struct JNINativeInterface {\n void* reserved0;\n jint (*A)(JNIEnv *, jclass c, const char *);\n};";

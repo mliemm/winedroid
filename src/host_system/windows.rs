@@ -1,18 +1,27 @@
 use std::cmp::Ordering;
 
-use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, SYSTEMTIME};
 use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+};
 use windows_sys::Win32::System::SystemInformation::{
     GetLocalTime, GetSystemTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes,
 };
+use windows_sys::Win32::System::Time::{
+    GetDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID,
+};
 
 use super::MemoryStats;
+
+const TIME_ZONE_INFORMATION_KEY: &str = "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation";
+const TIME_ZONES_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
 
 pub fn time_zone_id() -> Option<String> {
     if let Some(zone) = std::env::var("TZ")
@@ -22,6 +31,9 @@ pub fn time_zone_id() -> Option<String> {
     {
         return Some(zone);
     }
+    if let Some(zone) = windows_zone_key_name().and_then(|name| iana_id_for_windows_zone(&name)) {
+        return Some(zone);
+    }
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
     unsafe {
@@ -29,6 +41,92 @@ pub fn time_zone_id() -> Option<String> {
         GetLocalTime(&mut local);
     }
     offset_zone_id(utc, local)
+}
+
+fn windows_zone_key_name() -> Option<String> {
+    registry_string(TIME_ZONE_INFORMATION_KEY, "TimeZoneKeyName")
+        .or_else(dynamic_time_zone_key_name)
+}
+
+fn dynamic_time_zone_key_name() -> Option<String> {
+    let mut info: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    let result = unsafe { GetDynamicTimeZoneInformation(&mut info) };
+    if result == TIME_ZONE_ID_INVALID {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&info.TimeZoneKeyName);
+    let name = name.trim_end_matches('\0').trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+fn iana_id_for_windows_zone(zone_key_name: &str) -> Option<String> {
+    let subkey = format!("{TIME_ZONES_KEY}\\{zone_key_name}");
+    registry_string(&subkey, "IANA ID")
+}
+
+fn registry_string(subkey: &str, value: &str) -> Option<String> {
+    let subkey = wide_string(subkey);
+    let value = wide_string(value);
+    let mut key: HKEY = std::ptr::null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let result = read_registry_string(key, value.as_ptr());
+    unsafe { RegCloseKey(key) };
+    result
+}
+
+fn read_registry_string(key: HKEY, value: *const u16) -> Option<String> {
+    let mut kind = 0u32;
+    let mut size = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            value,
+            std::ptr::null(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS || kind != REG_SZ || size < 2 {
+        return None;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            value,
+            std::ptr::null(),
+            &mut kind,
+            buffer.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS || kind != REG_SZ {
+        return None;
+    }
+    let units: Vec<u16> = buffer
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let text = text.trim_end_matches('\0').trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn wide_string(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn offset_zone_id(utc: SYSTEMTIME, local: SYSTEMTIME) -> Option<String> {
@@ -176,6 +274,41 @@ mod tests {
         }
     }
 
+    fn configured_zone() -> Option<String> {
+        std::env::var("TZ")
+            .ok()
+            .map(|zone| zone.trim_start_matches(':').to_owned())
+            .filter(|zone| !zone.is_empty())
+    }
+
+    fn is_iana_region_id(zone: &str) -> bool {
+        let parts: Vec<&str> = zone.split('/').collect();
+        parts.len() >= 2
+            && parts[0].starts_with(|c: char| c.is_ascii_uppercase())
+            && parts.iter().all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+            })
+    }
+
+    fn is_offset_fallback(zone: &str) -> bool {
+        if zone == "UTC" {
+            return true;
+        }
+        let Some(rest) = zone.strip_prefix('+').or_else(|| zone.strip_prefix('-')) else {
+            return false;
+        };
+        let Some((hours, minutes)) = rest.split_once(':') else {
+            return false;
+        };
+        hours.len() == 2
+            && minutes.len() == 2
+            && hours.chars().all(|digit| digit.is_ascii_digit())
+            && minutes.chars().all(|digit| digit.is_ascii_digit())
+    }
+
     #[test]
     fn memory_reports_physical_totals_with_vm_stats_available() {
         let stats = memory();
@@ -259,18 +392,55 @@ mod tests {
 
     #[test]
     fn time_zone_id_names_the_host_zone() {
-        let configured = std::env::var("TZ")
-            .ok()
-            .map(|zone| zone.trim_start_matches(':').to_owned())
-            .filter(|zone| !zone.is_empty());
+        let configured = configured_zone();
         let zone = time_zone_id().expect("host_system::time_zone_id must name the host zone");
         assert!(!zone.is_empty());
         assert!(!zone.contains(char::is_whitespace));
         match configured {
             Some(configured) => assert_eq!(zone, configured),
             None => assert!(
-                crate::tzdata::zone_rules_for_id(&zone).is_some(),
-                "{zone} is not a zone id the guest tz database can parse"
+                crate::tzdata::zone_rules_for_id(&zone).is_some() || is_iana_region_id(&zone),
+                "{zone} is neither a zone id the guest tz database can parse nor an IANA region id"
+            ),
+        }
+    }
+
+    #[test]
+    fn time_zone_id_returns_an_iana_region_id_or_the_documented_offset_fallback() {
+        let zone = time_zone_id().expect("host_system::time_zone_id must name the host zone");
+        match configured_zone() {
+            Some(configured) => assert_eq!(zone, configured),
+            None => assert!(
+                is_iana_region_id(&zone) || is_offset_fallback(&zone),
+                "{zone} is neither an IANA region id nor the documented offset fallback"
+            ),
+        }
+    }
+
+    #[test]
+    fn time_zone_id_reads_the_registry_iana_id_for_taipei_standard_time_when_present() {
+        let registry_key_name = registry_string(TIME_ZONE_INFORMATION_KEY, "TimeZoneKeyName");
+        let host_zone = windows_zone_key_name();
+        assert_eq!(registry_key_name, host_zone);
+        let registry_iana_id = registry_string(
+            &format!("{TIME_ZONES_KEY}\\Taipei Standard Time"),
+            "IANA ID",
+        );
+        if host_zone.as_deref() != Some("Taipei Standard Time") {
+            return;
+        }
+        if let Some(iana_id) = &registry_iana_id {
+            assert_eq!(iana_id, "Asia/Taipei");
+        }
+        if configured_zone().is_some() {
+            return;
+        }
+        let zone = time_zone_id().expect("host_system::time_zone_id must name the host zone");
+        match registry_iana_id {
+            Some(iana_id) => assert_eq!(zone, iana_id),
+            None => assert!(
+                is_offset_fallback(&zone),
+                "{zone} is not the documented offset fallback used when the registry IANA ID is absent"
             ),
         }
     }

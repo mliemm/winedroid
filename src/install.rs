@@ -1154,6 +1154,43 @@ mod tests {
     use super::*;
     use crate::abi::{HostArch, HostOs, HostPlatform};
 
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        let output = std::process::Command::new("cmd")
+            .arg("/c")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .output()
+            .expect("mklink should run");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    fn link_file(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_file(target: &Path, link: &Path) {
+        std::os::windows::fs::symlink_file(target, link)
+            .expect("test file symlink should be created");
+    }
+
     #[test]
     fn persistent_layout_migrates_legacy_files_and_cache_without_data_loss() {
         let root = test_install_root("migrate");
@@ -1212,7 +1249,6 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn persistent_layout_rejects_a_symlinked_data_root_before_migration() {
         let root = test_install_root("data-symlink");
@@ -1224,8 +1260,7 @@ mod tests {
         fs::create_dir_all(layout.app_dir.join("cache")).expect("legacy cache should exist");
         fs::write(layout.app_dir.join("cache/legacy.bin"), b"legacy")
             .expect("legacy cache data should exist");
-        std::os::unix::fs::symlink(&outside, &layout.data_dir)
-            .expect("test data symlink should exist");
+        link_directory(&outside, &layout.data_dir);
 
         let error = prepare_persistent_dirs(&layout).expect_err("data symlink should be rejected");
 
@@ -1239,7 +1274,6 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn persistent_layout_rejects_a_symlinked_apps_root_before_writing() {
         let root = test_install_root("apps-symlink");
@@ -1247,8 +1281,7 @@ mod tests {
         fs::create_dir_all(outside_apps.join("com.example"))
             .expect("outside app directory should exist");
         fs::create_dir_all(&root).expect("prefix root should exist");
-        std::os::unix::fs::symlink(&outside_apps, root.join("apps"))
-            .expect("test apps symlink should exist");
+        link_directory(&outside_apps, &root.join("apps"));
         let prefix = WinedroidPrefix::from_root(root.clone());
         let layout = AppLayout::new(&prefix, "com.example").expect("layout should resolve");
 
@@ -1261,7 +1294,6 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn persistent_layout_rejects_a_symlinked_device_data_root() {
         let root = test_install_root("device-data-symlink");
@@ -1270,8 +1302,7 @@ mod tests {
         let outside = root.join("outside-device-data");
         fs::create_dir_all(&layout.app_dir).expect("app directory should exist");
         fs::create_dir_all(&outside).expect("outside directory should exist");
-        std::os::unix::fs::symlink(&outside, &layout.device_data_dir)
-            .expect("test device-data symlink should exist");
+        link_directory(&outside, &layout.device_data_dir);
 
         let error =
             prepare_persistent_dirs(&layout).expect_err("device data symlink should be rejected");
@@ -1286,7 +1317,6 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn install_layout_rejects_a_symlinked_output_before_resetting_generated_data() {
         let root = test_install_root("output-symlink");
@@ -1295,8 +1325,7 @@ mod tests {
         let layout = AppLayout::new(&prefix, "com.example").expect("layout should resolve");
         let outside = root.join("outside.apk");
         fs::write(&outside, b"outside").expect("outside file should exist");
-        std::os::unix::fs::symlink(&outside, &layout.source_apk)
-            .expect("test output symlink should exist");
+        link_file(&outside, &layout.source_apk);
 
         let error = create_layout_dirs(&layout).expect_err("output symlink should be rejected");
 

@@ -134,6 +134,81 @@ fn rename_child_moves_between_two_held_directories() {
 }
 
 #[test]
+fn posix_rename_of_a_read_only_file_succeeds() {
+    let fixture = Fixture::new("rename_readonly");
+    fs::write(fixture.path("source"), b"source").unwrap();
+    let root = fixture.dir();
+    root.set_child_readonly(&leaf("source"), true).unwrap();
+
+    root.rename_child(
+        &leaf("source"),
+        &root,
+        &leaf("renamed"),
+        RenameMode::Replace,
+    )
+    .unwrap();
+
+    assert!(!fixture.path("source").exists());
+    assert_eq!(fs::read(fixture.path("renamed")).unwrap(), b"source");
+}
+
+#[test]
+fn posix_rename_noreplace_of_a_read_only_file_succeeds() {
+    let fixture = Fixture::new("rename_readonly_noreplace");
+    fs::write(fixture.path("source"), b"source").unwrap();
+    let root = fixture.dir();
+    root.set_child_readonly(&leaf("source"), true).unwrap();
+
+    root.rename_child(
+        &leaf("source"),
+        &root,
+        &leaf("renamed"),
+        RenameMode::NoReplace,
+    )
+    .unwrap();
+
+    assert!(!fixture.path("source").exists());
+    assert_eq!(fs::read(fixture.path("renamed")).unwrap(), b"source");
+}
+
+#[test]
+fn posix_rename_over_a_read_only_destination_succeeds() {
+    let fixture = Fixture::new("rename_ro_dest");
+    fs::write(fixture.path("source"), b"source").unwrap();
+    fs::write(fixture.path("destination"), b"destination").unwrap();
+    let root = fixture.dir();
+    root.set_child_readonly(&leaf("destination"), true).unwrap();
+    root.rename_child(
+        &leaf("source"),
+        &root,
+        &leaf("destination"),
+        RenameMode::Replace,
+    )
+    .unwrap();
+
+    assert!(!fixture.path("source").exists());
+    assert_eq!(fs::read(fixture.path("destination")).unwrap(), b"source");
+}
+
+#[test]
+fn posix_rename_noreplace_of_a_read_only_source_succeeds() {
+    let fixture = Fixture::new("rename_ro_src");
+    fs::write(fixture.path("source"), b"source").unwrap();
+    let root = fixture.dir();
+    root.set_child_readonly(&leaf("source"), true).unwrap();
+    root.rename_child(
+        &leaf("source"),
+        &root,
+        &leaf("renamed"),
+        RenameMode::NoReplace,
+    )
+    .unwrap();
+
+    assert!(!fixture.path("source").exists());
+    assert_eq!(fs::read(fixture.path("renamed")).unwrap(), b"source");
+}
+
+#[test]
 fn posix_unlink_of_an_open_file_removes_the_name_and_keeps_the_handle_readable() {
     let fixture = Fixture::new("unlink_open");
     fs::write(fixture.path("held"), b"payload").unwrap();
@@ -269,6 +344,26 @@ fn relock_downgrades_an_exclusive_range_to_shared() {
     second.lock(LockKind::Unlock, 0, 1).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn relock_records_the_missing_atomic_lock_type_change_because_lockfileex_cannot_change_a_lock_type()
+{
+    let fixture = Fixture::new("relock_primitive");
+    fs::write(fixture.path("locked"), b"locked").unwrap();
+    let root = fixture.dir();
+    let handle = root.open_child_file(&leaf("locked"), read_write()).unwrap();
+
+    handle.lock(LockKind::Exclusive, 0, 1).unwrap();
+    handle.relock(LockKind::Shared, 0, 1).unwrap();
+
+    assert!(
+        crate::missing::recorded_entries()
+            .iter()
+            .any(|entry| entry.primitive == "atomic byte-range lock type change"),
+        "LockFileEx has no atomic lock type change, so relock must report the missing primitive instead of hiding the window"
+    );
+}
+
 #[test]
 fn posix_unlock_of_an_unlocked_range_succeeds() {
     let fixture = Fixture::new("unlock_unlocked");
@@ -367,6 +462,70 @@ fn stat_child_reports_not_found_for_a_missing_leaf() {
 }
 
 #[test]
+fn posix_lookup_of_a_differently_cased_name_is_not_found() {
+    let fixture = Fixture::new("case_lookup");
+    let root = fixture.dir();
+    root.mkdir_child(&leaf("held")).unwrap();
+    let held = root.open_child(&leaf("held")).unwrap();
+    fs::write(fixture.path("held/A.txt"), b"upper").unwrap();
+
+    assert_eq!(
+        held.stat_child(&leaf("a.txt")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        held.open_child_file(&leaf("a.txt"), OpenFlags::READ)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(held.read_dir_names().unwrap(), vec!["A.txt".to_owned()]);
+}
+
+#[test]
+fn posix_case_distinct_names_are_two_files_in_a_directory_the_layer_created() {
+    let fixture = Fixture::new("case_distinct");
+    let root = fixture.dir();
+    root.mkdir_child(&leaf("created")).unwrap();
+
+    fs::write(fixture.path("created/A.txt"), b"upper").unwrap();
+    fs::write(fixture.path("created/a.txt"), b"lower").unwrap();
+
+    let mut names: Vec<String> = fs::read_dir(fixture.path("created"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["A.txt".to_owned(), "a.txt".to_owned()]);
+    assert_eq!(fs::read(fixture.path("created/A.txt")).unwrap(), b"upper");
+    assert_eq!(fs::read(fixture.path("created/a.txt")).unwrap(), b"lower");
+}
+
+#[cfg(windows)]
+#[test]
+fn create_without_the_exclusive_flag_refuses_a_case_only_collision_in_a_directory_without_the_case_sensitive_flag(
+) {
+    let fixture = Fixture::new("case_collision");
+    let root = fixture.dir();
+    root.open_child_file(
+        &leaf("A.txt"),
+        OpenFlags::WRITE
+            .union(OpenFlags::CREATE)
+            .union(OpenFlags::EXCLUSIVE),
+    )
+    .unwrap();
+
+    let error = root
+        .open_child_file(&leaf("a.txt"), OpenFlags::WRITE.union(OpenFlags::CREATE))
+        .err()
+        .unwrap();
+
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(root.read_dir_names().unwrap(), vec!["A.txt".to_owned()]);
+}
+
+#[test]
 fn map_granularity_is_a_power_of_two_at_least_one_page() {
     let granularity = map_granularity();
 
@@ -409,6 +568,28 @@ fn validate_leaf_rejects_empty_dot_dotdot_and_a_slash() {
     );
     validate_leaf(&leaf("a")).unwrap();
     validate_leaf(&leaf("...")).unwrap();
+}
+
+#[test]
+fn a_colon_in_a_leaf_never_creates_an_alternate_data_stream() {
+    let fixture = Fixture::new("leaf_colon");
+    let root = fixture.dir();
+
+    let result = root.open_child_file(
+        &leaf("a:b"),
+        OpenFlags::WRITE
+            .union(OpenFlags::CREATE)
+            .union(OpenFlags::EXCLUSIVE),
+    );
+
+    assert!(!fixture.path("a").exists());
+    #[cfg(windows)]
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    #[cfg(not(windows))]
+    {
+        result.unwrap();
+        assert_eq!(root.read_dir_names().unwrap(), vec!["a:b".to_owned()]);
+    }
 }
 
 #[test]

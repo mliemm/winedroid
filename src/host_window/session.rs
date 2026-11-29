@@ -4415,6 +4415,32 @@ mod surface_text_tests {
 mod screenshot_tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        let output = std::process::Command::new("cmd")
+            .arg("/c")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .output()
+            .expect("mklink should run");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn screenshot_file_name_is_timestamped_png() {
         let name = screenshot_file_name();
@@ -4456,7 +4482,6 @@ mod screenshot_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn save_uses_the_held_screenshot_root_after_visible_replacement() {
         let nanos = SystemTime::now()
@@ -4475,8 +4500,7 @@ mod screenshot_tests {
         let screenshot_dir = crate::external_storage::ScreenshotDirectory::from_host_root(&visible)
             .expect("screenshot capability should open");
         fs::rename(&visible, &moved).expect("visible root should move");
-        std::os::unix::fs::symlink(&outside, &visible)
-            .expect("replacement root should be a symlink");
+        link_directory(&outside, &visible);
         SCREENSHOT_DIR.with(|slot| *slot.borrow_mut() = Some(screenshot_dir));
 
         save_screenshot_png(b"PNGDATA").expect("save should succeed");

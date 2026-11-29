@@ -551,6 +551,43 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        let output = std::process::Command::new("cmd")
+            .arg("/c")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .output()
+            .expect("mklink should run");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    fn link_file(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_file(target: &Path, link: &Path) {
+        std::os::windows::fs::symlink_file(target, link)
+            .expect("test file symlink should be created");
+    }
+
     static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     #[test]
@@ -652,11 +689,8 @@ mod tests {
             .unwrap());
     }
 
-    #[cfg(unix)]
     #[test]
     fn openat_truncate_stays_in_held_parent_after_path_swap() {
-        use std::os::unix::fs::symlink;
-
         let fixture = Fixture::new("truncate_parent_swap");
         fs::create_dir(fixture.root.join("inside")).unwrap();
         fs::write(fixture.root.join("inside/value"), b"inside").unwrap();
@@ -666,7 +700,7 @@ mod tests {
         let held = root.open_child(cstr("inside")).unwrap();
 
         fs::rename(fixture.root.join("inside"), fixture.root.join("moved")).unwrap();
-        symlink(fixture.root.join("outside"), fixture.root.join("inside")).unwrap();
+        link_directory(&fixture.root.join("outside"), &fixture.root.join("inside"));
         held.open_truncate(&[cstring("value")]).unwrap();
 
         assert_eq!(fs::read(fixture.root.join("moved/value")).unwrap(), b"");
@@ -676,20 +710,16 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn openat_truncate_rejects_a_final_symlink() {
-        use std::os::unix::fs::symlink;
-
         let fixture = Fixture::new("truncate_leaf_symlink");
         fs::create_dir(fixture.root.join("inside")).unwrap();
         fs::create_dir(fixture.root.join("outside")).unwrap();
         fs::write(fixture.root.join("outside/value"), b"outside").unwrap();
-        symlink(
-            fixture.root.join("outside/value"),
-            fixture.root.join("inside/value"),
-        )
-        .unwrap();
+        link_file(
+            &fixture.root.join("outside/value"),
+            &fixture.root.join("inside/value"),
+        );
         let root = Directory::open_ambient(&fixture.root).unwrap();
 
         assert!(root
@@ -701,11 +731,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn mkdirat_and_unlinkat_stay_in_held_parent() {
-        use std::os::unix::fs::symlink;
-
         let fixture = Fixture::new("mkdir_unlink_parent_swap");
         fs::create_dir(fixture.root.join("inside")).unwrap();
         fs::write(fixture.root.join("inside/remove"), b"inside").unwrap();
@@ -715,7 +742,7 @@ mod tests {
         let held = root.open_child(cstr("inside")).unwrap();
 
         fs::rename(fixture.root.join("inside"), fixture.root.join("moved")).unwrap();
-        symlink(fixture.root.join("outside"), fixture.root.join("inside")).unwrap();
+        link_directory(&fixture.root.join("outside"), &fixture.root.join("inside"));
         held.mkdir(&[cstring("created")]).unwrap();
         held.remove(&[cstring("remove")]).unwrap();
         held.remove(&[cstring("created")]).unwrap();
@@ -728,11 +755,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn renameat_uses_both_held_parents_after_path_swaps() {
-        use std::os::unix::fs::symlink;
-
         let fixture = Fixture::new("rename_parent_swap");
         for name in [
             "source",
@@ -758,16 +782,14 @@ mod tests {
             fixture.root.join("moved_destination"),
         )
         .unwrap();
-        symlink(
-            fixture.root.join("outside_source"),
-            fixture.root.join("source"),
-        )
-        .unwrap();
-        symlink(
-            fixture.root.join("outside_destination"),
-            fixture.root.join("destination"),
-        )
-        .unwrap();
+        link_directory(
+            &fixture.root.join("outside_source"),
+            &fixture.root.join("source"),
+        );
+        link_directory(
+            &fixture.root.join("outside_destination"),
+            &fixture.root.join("destination"),
+        );
         source
             .rename(&[cstring("value")], &destination, &[cstring("renamed")])
             .unwrap();
@@ -784,11 +806,8 @@ mod tests {
         assert!(!fixture.root.join("outside_destination/renamed").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn atomic_replace_and_mkdir_all_stay_in_held_root_after_path_swap() {
-        use std::os::unix::fs::symlink;
-
         let fixture = Fixture::new("atomic_replace_root_swap");
         fs::create_dir_all(fixture.root.join("inside/preferences")).unwrap();
         fs::create_dir_all(fixture.root.join("outside/preferences")).unwrap();
@@ -797,7 +816,7 @@ mod tests {
         let held = Directory::open_ambient(&inside).unwrap();
 
         fs::rename(&inside, fixture.root.join("moved")).unwrap();
-        symlink(fixture.root.join("outside"), &inside).unwrap();
+        link_directory(&fixture.root.join("outside"), &inside);
         held.mkdir_all(&[cstring("created"), cstring("nested")])
             .unwrap();
         held.atomic_replace(&[cstring("preferences"), cstring("store")], b"inside")

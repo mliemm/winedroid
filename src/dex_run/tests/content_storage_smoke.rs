@@ -2603,6 +2603,7 @@ impl SqliteTestFixture {
             "winedroid-content-storage-{name}-{}-{id}",
             std::process::id()
         ));
+        fs::remove_dir_all(&data_dir).ok();
         fs::create_dir_all(&data_dir).expect("SQLite test data directory should exist");
         let program = DexProgram::with_app_data_dir(dex_files, data_dir.clone())
             .expect("SQLite test program should have private storage");

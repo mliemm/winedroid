@@ -4858,15 +4858,27 @@ fn runtime_heap_bytes() -> (i64, i64, i64) {
     let max = if system_total > 0 {
         (system_total / 4).clamp(64 * MIB, 512 * MIB)
     } else {
+        record_unavailable_heap_source("physical memory total");
         256 * MIB
     };
     let free = if resident > 0 {
         (max - resident).clamp(0, max)
     } else {
+        record_unavailable_heap_source("resident set size");
         max / 2
     };
 
     (max, max, free)
+}
+
+fn record_unavailable_heap_source(source: &str) {
+    let primitive = "runtime heap accounting";
+    crate::missing::record(
+        primitive,
+        &format!(
+            "Runtime.maxMemory and Runtime.freeMemory cannot read the host {source}\nnext missing primitive: {primitive}"
+        ),
+    );
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ FRAMEWORKS_BASE_PATHS=(core/java core/jni core/res graphics/java libs/androidfw 
 
 LIBCORE_PATHS=(ojluni/src/main luni/src/main json/src/main)
 
-ART_PATHS=(runtime libdexfile)
+ART_PATHS=(runtime libdexfile compiler libartbase libelffile libprofile openjdkjvmti)
 
 DALVIK_PATHS=(docs opcode-gen)
 
@@ -25,7 +25,8 @@ CTS_PATHS=(tests/tests/view tests/tests/widget tests/tests/text
            tests/tests/graphics tests/tests/content tests/tests/database)
 
 ANDROIDX_BRANCH="androidx-main"
-ANDROIDX_PATHS=(appcompat activity fragment core compose room sqlite datastore lifecycle)
+ANDROIDX_PATHS=(appcompat activity fragment core compose room sqlite datastore lifecycle
+                constraintlayout graphics)
 
 fetch_sparse() {
     local url="$1" dest="$2" ref="$3"

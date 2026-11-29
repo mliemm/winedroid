@@ -5,32 +5,33 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileRenameInformation, FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-    FILE_OVERWRITE, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileRenameInformationEx, NtCreateFile, NtSetInformationFile, FILE_CREATE, FILE_DIRECTORY_FILE,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE,
+    FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+    RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    CreateFileW, FileBasicInfo, FileCaseSensitiveInfo, FileDispositionInfo, FileDispositionInfoEx,
     FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FlushFileBuffers, GetDiskFreeSpaceExW,
     GetDiskFreeSpaceW, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, LockFileEx, SetFileInformationByHandle, UnlockFileEx,
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DELETE_CHILD, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING, SYNCHRONIZE,
-    VOLUME_NAME_DOS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_WRITE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
+    SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
@@ -45,10 +46,13 @@ use super::{
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_LOCK_VIOLATION: i32 = 33;
 const ERROR_NOT_LOCKED: i32 = 158;
+const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_INVALID_HANDLE: i32 = 6;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0008;
+const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
 const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 const DIRECTORY_FLUSH_ACCESS: u32 = FILE_LIST_DIRECTORY
     | FILE_ADD_FILE
@@ -220,11 +224,12 @@ impl Dir {
         } else {
             options |= FILE_NON_DIRECTORY_FILE;
         }
-        let existing = if flags.contains(OpenFlags::TRUNCATE) {
-            FILE_OVERWRITE
-        } else {
-            FILE_OPEN
-        };
+        let existing =
+            if flags.contains(OpenFlags::TRUNCATE) && !flags.contains(OpenFlags::NOFOLLOW) {
+                FILE_OVERWRITE
+            } else {
+                FILE_OPEN
+            };
         if !flags.contains(OpenFlags::CREATE) || flags.contains(OpenFlags::EXCLUSIVE) {
             let disposition = if flags.contains(OpenFlags::EXCLUSIVE) {
                 FILE_CREATE
@@ -234,19 +239,32 @@ impl Dir {
             let handle = self.finish_open(name, access, disposition, options, flags)?;
             return Ok((handle, flags.contains(OpenFlags::CREATE)));
         }
+        let mut collision: Option<io::Error> = None;
         loop {
             match nt_open(self.raw(), name, access, FILE_CREATE, options) {
                 Ok(handle) => {
+                    let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
                     let handle = self.finish_handle(handle, flags)?;
                     return Ok((handle, true));
                 }
-                Err(error) if is_name_collision(&error) => {
+                Err(collision_error) if is_name_collision(&collision_error) => {
                     match nt_open(self.raw(), name, access, existing, options) {
                         Ok(handle) => {
+                            let handle =
+                                unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+                            if !leaf_matches(&final_path(handle.as_raw_handle())?, name) {
+                                return Err(collision_error);
+                            }
                             let handle = self.finish_handle(handle, flags)?;
                             return Ok((handle, false));
                         }
-                        Err(error) if is_not_found(&error) => continue,
+                        Err(error) if is_not_found(&error) => {
+                            if let Some(previous) = collision.take() {
+                                return Err(previous);
+                            }
+                            collision = Some(collision_error);
+                            continue;
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -264,11 +282,11 @@ impl Dir {
         flags: OpenFlags,
     ) -> io::Result<FileHandle> {
         let handle = nt_open(self.raw(), name, access, disposition, options)?;
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
         self.finish_handle(handle, flags)
     }
 
-    fn finish_handle(&self, handle: RawHandle, flags: OpenFlags) -> io::Result<FileHandle> {
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+    fn finish_handle(&self, handle: OwnedHandle, flags: OpenFlags) -> io::Result<FileHandle> {
         let attributes = attributes_of(handle.as_raw_handle())?;
         if flags.contains(OpenFlags::NOFOLLOW) && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::new(
@@ -277,10 +295,11 @@ impl Dir {
             ));
         }
         let path = final_path(handle.as_raw_handle())?;
-        Ok(FileHandle {
-            file: File::from(handle),
-            path,
-        })
+        let file = File::from(handle);
+        if flags.contains(OpenFlags::TRUNCATE) {
+            file.set_len(0)?;
+        }
+        Ok(FileHandle { file, path })
     }
 
     pub fn mkdir_child(&self, name: &CStr) -> io::Result<()> {
@@ -288,11 +307,14 @@ impl Dir {
         let handle = nt_open(
             self.raw(),
             name,
-            DIRECTORY_ACCESS | FILE_READ_ATTRIBUTES | DELETE,
+            DIRECTORY_ACCESS | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE,
             FILE_CREATE,
             FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
         )?;
-        drop(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) });
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+        if let Err(error) = set_case_sensitive(handle.as_raw_handle()) {
+            record_case_sensitive_names_missing(&error);
+        }
         Ok(())
     }
 
@@ -370,34 +392,45 @@ impl Dir {
         let mut buffer = vec![0u64; (header + name_bytes).div_ceil(std::mem::size_of::<u64>())];
         let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         unsafe {
-            (*info).Anonymous.Flags = match mode {
-                RenameMode::Replace => {
-                    FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
-                }
-                RenameMode::NoReplace => 0,
-            };
+            (*info).Anonymous.Flags = FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE
+                | match mode {
+                    RenameMode::Replace => {
+                        FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+                    }
+                    RenameMode::NoReplace => 0,
+                };
             (*info).RootDirectory = to.raw() as HANDLE;
             (*info).FileNameLength = name_bytes as u32;
             ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
         }
-        let class = match mode {
-            RenameMode::Replace => FileRenameInformationEx,
-            RenameMode::NoReplace => FileRenameInformation,
-        };
-        let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-        let status = unsafe {
-            NtSetInformationFile(
-                handle.as_raw_handle() as HANDLE,
-                &mut status_block,
-                info.cast(),
-                (buffer.len() * std::mem::size_of::<u64>()) as u32,
-                class,
-            )
-        };
-        if status < 0 {
-            return Err(nt_error(status));
+        let class = FileRenameInformationEx;
+        let mut cleared_readonly = false;
+        loop {
+            let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+            let status = unsafe {
+                NtSetInformationFile(
+                    handle.as_raw_handle() as HANDLE,
+                    &mut status_block,
+                    info.cast(),
+                    (buffer.len() * std::mem::size_of::<u64>()) as u32,
+                    class,
+                )
+            };
+            if status >= 0 {
+                return Ok(());
+            }
+            let error = nt_error(status);
+            if cleared_readonly
+                || !matches!(mode, RenameMode::Replace)
+                || error.raw_os_error() != Some(ERROR_ACCESS_DENIED)
+            {
+                return Err(error);
+            }
+            if self.set_child_readonly(to_name, false).is_err() {
+                return Err(error);
+            }
+            cleared_readonly = true;
         }
-        Ok(())
     }
 
     pub fn read_dir_names(&self) -> io::Result<Vec<String>> {
@@ -577,6 +610,7 @@ impl FileHandle {
     }
 
     pub fn relock(&self, kind: LockKind, offset: u64, length: u64) -> io::Result<()> {
+        record_relock_limitation();
         self.unlock(offset, length)?;
         match self.lock(kind, offset, length) {
             Ok(()) => Ok(()),
@@ -708,7 +742,7 @@ fn nt_open(
         Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: root as HANDLE,
         ObjectName: &unicode,
-        Attributes: OBJ_CASE_INSENSITIVE,
+        Attributes: windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE,
         SecurityDescriptor: ptr::null(),
         SecurityQualityOfService: ptr::null(),
     };
@@ -875,4 +909,53 @@ fn is_name_collision(error: &io::Error) -> bool {
 
 fn is_not_found(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(2) | Some(3))
+}
+
+fn set_case_sensitive(handle: RawHandle) -> io::Result<()> {
+    let info = FILE_CASE_SENSITIVE_INFO {
+        Flags: FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+    };
+    let result = unsafe {
+        SetFileInformationByHandle(
+            handle as HANDLE,
+            FileCaseSensitiveInfo,
+            (&info as *const FILE_CASE_SENSITIVE_INFO).cast(),
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn leaf_matches(path: &Path, name: &CStr) -> bool {
+    let Some(leaf) = path.file_name() else {
+        return false;
+    };
+    leaf.to_str() == std::str::from_utf8(name.to_bytes()).ok()
+}
+
+fn record_case_sensitive_names_missing(error: &io::Error) {
+    static RECORDED: AtomicBool = AtomicBool::new(false);
+    if RECORDED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::missing::record(
+        "case-sensitive directory names",
+        &format!(
+            "FIXME: SetFileInformationByHandle(FileCaseSensitiveInfo) failed for a directory created by host_fs::Dir::mkdir_child: {error}\nhost: windows\nnext missing primitive: case-sensitive directory names"
+        ),
+    );
+}
+
+fn record_relock_limitation() {
+    static RECORDED: AtomicBool = AtomicBool::new(false);
+    if RECORDED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::missing::record(
+        "atomic byte-range lock type change",
+        "FIXME: host_fs::FileHandle::relock releases the range before reacquiring it because LockFileEx cannot change a byte-range lock type in one call\nhost: windows\nnext missing primitive: atomic byte-range lock type change",
+    );
 }

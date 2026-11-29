@@ -58,7 +58,7 @@ impl DexProgram {
             let [original, context] = invocation?.arguments.as_slice() else {
                 return None;
             };
-            let clone = self.layout_inflater_for_context(context);
+            let clone = self.cloned_layout_inflater_for_context(context);
             let clone_has_factory = self
                 .read_stored_instance_field(&clone, &layout_inflater_factory_set_field())
                 .is_some();
@@ -219,6 +219,30 @@ impl DexProgram {
         };
         let inflater = DexValue::Reference(std::rc::Rc::from(format!(
             "Landroid/view/LayoutInflater;:context:{}",
+            map_identity_key(&context)
+        )));
+        self.write_stored_instance_field(&inflater, &layout_inflater_context_field(), context);
+        inflater
+    }
+
+    // cite: frameworks-base LayoutInflater.java#LayoutInflater, cloneInContext, mFactorySet
+    pub(in crate::dex_run) fn cloned_layout_inflater_for_context(
+        &self,
+        context: &DexValue,
+    ) -> DexValue {
+        let context = if dex_value_is_object_like(context) {
+            context.clone()
+        } else {
+            self.application_value()
+        };
+        let serial = {
+            let mut runtime = self.runtime.borrow_mut();
+            let serial = runtime.next_object_id;
+            runtime.next_object_id += 1;
+            serial
+        };
+        let inflater = DexValue::Reference(std::rc::Rc::from(format!(
+            "Landroid/view/LayoutInflater;:clone:{serial}:{}",
             map_identity_key(&context)
         )));
         self.write_stored_instance_field(&inflater, &layout_inflater_context_field(), context);

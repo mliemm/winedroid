@@ -1096,14 +1096,49 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::fs::OpenOptions;
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::process::Command;
     use std::thread;
     use std::time::Duration;
 
     use super::*;
+
+    #[cfg(unix)]
+    fn link_directory(target: &std::path::Path, link: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &std::path::Path, link: &std::path::Path) {
+        use std::os::windows::process::CommandExt;
+
+        let output = std::process::Command::new("cmd")
+            .arg("/c")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .output()
+            .expect("mklink should run");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    fn link_file(target: &std::path::Path, link: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_file(target: &std::path::Path, link: &std::path::Path) {
+        std::os::windows::fs::symlink_file(target, link)
+            .expect("test file symlink should be created");
+    }
 
     #[test]
     fn capability_vfs_open_in_a_watched_directory_is_a_missing_primitive() {
@@ -1343,7 +1378,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn capability_vfs_stays_in_held_directory_after_path_replacement() {
         let fixture = Fixture::new("parent_swap");
@@ -1353,7 +1387,7 @@ mod tests {
         let moved = fixture.root.join("moved");
 
         fs::rename(&fixture.database_directory, &moved).unwrap();
-        symlink(&outside, &fixture.database_directory).unwrap();
+        link_directory(&outside, &fixture.database_directory);
         let connection =
             CapabilityConnection::open(directory, CString::new("main.db").unwrap()).unwrap();
         connection
@@ -1368,13 +1402,12 @@ mod tests {
         assert!(!outside.join("main.db-shm").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn capability_vfs_rejects_a_final_database_symlink() {
         let fixture = Fixture::new("leaf_symlink");
         let outside = fixture.root.join("outside.db");
         fs::write(&outside, b"outside").unwrap();
-        symlink(&outside, fixture.database_directory.join("main.db")).unwrap();
+        link_file(&outside, &fixture.database_directory.join("main.db"));
         let directory = Directory::open_ambient(&fixture.database_directory).unwrap();
 
         assert!(CapabilityConnection::open(directory, CString::new("main.db").unwrap()).is_err());

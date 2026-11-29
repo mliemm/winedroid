@@ -561,6 +561,32 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("test symlink should be created");
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        let output = std::process::Command::new("cmd")
+            .arg("/c")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .output()
+            .expect("mklink should run");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn test_prefix() -> WinedroidPrefix {
         WinedroidPrefix::from_root(PathBuf::from("/prefix"))
     }
@@ -834,14 +860,12 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn provisioning_rejects_a_symlinked_storage_root() {
         let root = test_root("storage-symlink");
         let outside = root.join("outside");
         fs::create_dir_all(&outside).expect("outside directory should exist");
-        std::os::unix::fs::symlink(&outside, root.join("storage"))
-            .expect("test storage symlink should exist");
+        link_directory(&outside, &root.join("storage"));
         let prefix = WinedroidPrefix::from_root(root.clone());
 
         assert!(provision_shared_storage(&prefix).is_err());
@@ -850,7 +874,6 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn app_provisioning_rejects_a_symlinked_android_ancestor() {
         let root = test_root("android-symlink");
@@ -858,8 +881,7 @@ mod tests {
         let outside = root.join("outside");
         fs::create_dir_all(&storage).expect("storage directory should exist");
         fs::create_dir_all(&outside).expect("outside directory should exist");
-        std::os::unix::fs::symlink(&outside, storage.join("Android"))
-            .expect("test Android symlink should exist");
+        link_directory(&outside, &storage.join("Android"));
         let prefix = WinedroidPrefix::from_root(root.clone());
 
         assert!(provision_app_external_storage(&prefix, "com.example").is_err());

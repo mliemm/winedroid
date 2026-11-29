@@ -76,12 +76,11 @@ pub fn header_slots(header: &str, struct_name: &str) -> Vec<Slot> {
 }
 
 fn art_definition(source: &str, name: &str) -> Option<String> {
-    let at = source.lines().scan(0usize, |offset, line| {
-        let start = *offset;
-        *offset += line.len() + 1;
-        Some((start, line))
-    });
-    for (start, line) in at {
+    let mut offset = 0usize;
+    for raw in source.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start();
         let Some(rest) = trimmed.strip_prefix("static ") else {
             continue;

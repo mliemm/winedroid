@@ -77,7 +77,7 @@ impl Profile {
     // cite: art profile_compilation_info.cc#Load
     pub fn deserialize(bytes: &[u8]) -> Option<Profile> {
         let mut cursor = 0usize;
-        let mut read_u32 = |cursor: &mut usize| -> Option<u32> {
+        let read_u32 = |cursor: &mut usize| -> Option<u32> {
             let slice = bytes.get(*cursor..*cursor + 4)?;
             *cursor += 4;
             Some(u32::from_le_bytes(slice.try_into().ok()?))

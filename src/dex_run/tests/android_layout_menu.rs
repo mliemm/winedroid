@@ -243,6 +243,15 @@ fn builtin_layout_inflater_from_returns_bootstrap_reference() {
             parameters: vec!["Landroid/content/Context;".to_owned()],
         },
     };
+    let get_context = DexMethodId {
+        class_descriptor: "Landroid/view/LayoutInflater;".to_owned(),
+        name: "getContext".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "L".to_owned(),
+            return_type: "Landroid/content/Context;".to_owned(),
+            parameters: Vec::new(),
+        },
+    };
     let inflate = DexMethodId {
         class_descriptor: "Landroid/view/LayoutInflater;".to_owned(),
         name: "inflate".to_owned(),
@@ -324,27 +333,27 @@ fn builtin_layout_inflater_from_returns_bootstrap_reference() {
     };
     assert!(program.value_matches_type(&from_inflater, "Landroid/view/LayoutInflater;"));
     assert_eq!(
-        program.invoke_builtin_method(&from, Some(&test_invocation(vec![context]))),
-        Some(DexExecutionResult::Value(from_inflater))
+        program.invoke_builtin_method(&from, Some(&test_invocation(vec![context.clone()]))),
+        Some(DexExecutionResult::Value(from_inflater.clone()))
     );
     assert_eq!(
         program.invoke_builtin_method(&get_factory, None),
         Some(DexExecutionResult::Value(DexValue::Null))
     );
+    let Some(DexExecutionResult::Value(cloned_inflater)) = program.invoke_builtin_method(
+        &clone_in_context,
+        Some(&test_invocation(vec![
+            DexValue::Reference(std::rc::Rc::from("Landroid/view/LayoutInflater;.bootstrap")),
+            context.clone(),
+        ])),
+    ) else {
+        panic!("cloneInContext should return an inflater");
+    };
+    assert_ne!(cloned_inflater, from_inflater);
+    assert!(program.value_matches_type(&cloned_inflater, "Landroid/view/LayoutInflater;"));
     assert_eq!(
-        program.invoke_builtin_method(
-            &clone_in_context,
-            Some(&test_invocation(vec![
-                DexValue::Reference(std::rc::Rc::from("Landroid/view/LayoutInflater;.bootstrap")),
-                DexValue::Reference(std::rc::Rc::from("Landroid/content/Context;.bootstrap")),
-            ])),
-        ),
-        program.invoke_builtin_method(
-            &from,
-            Some(&test_invocation(vec![DexValue::Reference(
-                std::rc::Rc::from("Landroid/content/Context;.bootstrap")
-            )]))
-        )
+        program.invoke_builtin_method(&get_context, Some(&test_invocation(vec![cloned_inflater]))),
+        Some(DexExecutionResult::Value(context))
     );
     assert_eq!(
         program.invoke_builtin_method(&set_factory2, Some(&factory_invocation)),
@@ -814,4 +823,60 @@ fn builtin_layout_inflater_factories_are_set_once_per_context_and_copied_by_clon
         call(&get, vec![cloned]),
         Some(DexExecutionResult::Value(merged))
     );
+}
+
+// cite: frameworks-base LayoutInflater.java#LayoutInflater, cloneInContext, mFactorySet
+#[test]
+fn builtin_layout_inflater_clone_in_the_same_context_is_a_distinct_inflater() {
+    let program = DexProgram::new(Vec::new());
+    let class = "Landroid/view/LayoutInflater;";
+    let from = builtin_method(class, "from", class, &["Landroid/content/Context;"]);
+    let set2 = builtin_method(
+        class,
+        "setFactory2",
+        "V",
+        &["Landroid/view/LayoutInflater$Factory2;"],
+    );
+    let get2 = builtin_method(
+        class,
+        "getFactory2",
+        "Landroid/view/LayoutInflater$Factory2;",
+        &[],
+    );
+    let clone = builtin_method(
+        class,
+        "cloneInContext",
+        class,
+        &["Landroid/content/Context;"],
+    );
+    let call = |method: &DexMethodId, arguments: Vec<DexValue>| {
+        program.invoke_builtin_method(method, Some(&test_invocation(arguments)))
+    };
+    let activity = program.allocate_object("Lcom/example/SettingsActivity;".to_owned());
+    let factory = program.allocate_object("Lcom/example/Factory2;".to_owned());
+    let Some(DexExecutionResult::Value(original)) = call(&from, vec![activity.clone()]) else {
+        panic!("from should return an inflater");
+    };
+    assert_eq!(
+        call(&set2, vec![original.clone(), factory.clone()]),
+        Some(DexExecutionResult::Void)
+    );
+
+    let Some(DexExecutionResult::Value(cloned)) = call(&clone, vec![original.clone(), activity])
+    else {
+        panic!("cloneInContext should return an inflater");
+    };
+    assert_ne!(cloned, original);
+    assert_eq!(
+        call(&get2, vec![cloned.clone()]),
+        Some(DexExecutionResult::Value(factory.clone()))
+    );
+    assert_eq!(
+        call(&set2, vec![cloned.clone(), factory.clone()]),
+        Some(DexExecutionResult::Void)
+    );
+    let Some(DexExecutionResult::Throw(error)) = call(&set2, vec![original, factory]) else {
+        panic!("a second factory on the original inflater should still throw");
+    };
+    assert!(program.value_matches_type(&error, "Ljava/lang/IllegalStateException;"));
 }
