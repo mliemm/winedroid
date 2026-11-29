@@ -1,3 +1,4 @@
+// cite: bionic strerror.cpp#__sys_error_strings
 pub const COUNT: usize = 134;
 
 pub const TABLE: [Option<&str>; COUNT] = [
@@ -136,3 +137,42 @@ pub const TABLE: [Option<&str>; COUNT] = [
     Some("Operation not possible due to RF-kill"),
     Some("Memory page has hardware error"),
 ];
+
+pub fn message(error: i32) -> Option<&'static str> {
+    usize::try_from(error)
+        .ok()
+        .filter(|index| *index < COUNT)
+        .and_then(|index| TABLE[index])
+}
+
+pub fn from_io_error(error: &std::io::Error) -> i32 {
+    use std::io::ErrorKind;
+
+    match error.kind() {
+        ErrorKind::NotFound => 2,
+        ErrorKind::PermissionDenied => 13,
+        ErrorKind::AlreadyExists => 17,
+        ErrorKind::NotADirectory => 20,
+        ErrorKind::IsADirectory => 21,
+        ErrorKind::InvalidInput | ErrorKind::InvalidData => 22,
+        ErrorKind::FileTooLarge => 27,
+        ErrorKind::StorageFull => 28,
+        ErrorKind::ReadOnlyFilesystem => 30,
+        ErrorKind::BrokenPipe => 32,
+        ErrorKind::DirectoryNotEmpty => 39,
+        ErrorKind::Unsupported => 95,
+        ErrorKind::TimedOut => 110,
+        ErrorKind::ConnectionRefused | ErrorKind::NotConnected => 111,
+        ErrorKind::Interrupted => 4,
+        ErrorKind::WouldBlock => 11,
+        ErrorKind::OutOfMemory => 12,
+        _ => 5,
+    }
+}
+
+pub fn describe(error: &std::io::Error) -> String {
+    let code = from_io_error(error);
+    message(code)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Unknown error {code}"))
+}

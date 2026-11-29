@@ -1491,13 +1491,8 @@ impl DexProgram {
 
 // cite: libcore UUID.java#randomUUID
 fn random_uuid_string() -> Option<String> {
-    use std::io::Read;
-
     let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .ok()?
-        .read_exact(&mut bytes)
-        .ok()?;
+    crate::host_system::random_bytes(&mut bytes).ok()?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
 

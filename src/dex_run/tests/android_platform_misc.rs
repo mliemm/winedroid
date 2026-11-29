@@ -2021,7 +2021,7 @@ fn builtin_telephony_sim_country_iso_reads_the_sim_property_or_empty() {
             std::rc::Rc::from("Landroid/telephony/TelephonyManager;:phone"),
         )])),
     );
-    let expected = crate::native::bionic::props::get("gsm.sim.operator.iso-country")
+    let expected = crate::property_store::get("gsm.sim.operator.iso-country")
         .and_then(|list| list.split(',').next().map(str::to_owned))
         .unwrap_or_default();
 
@@ -2052,7 +2052,7 @@ fn builtin_audio_manager_stream_max_volume_follows_audio_service_defaults() {
         )
     };
 
-    if crate::native::bionic::props::get("ro.config.media_vol_steps").is_none() {
+    if crate::property_store::get("ro.config.media_vol_steps").is_none() {
         assert_eq!(max(3), Some(DexExecutionResult::Int(15)));
     }
     assert_eq!(max(1), Some(DexExecutionResult::Int(7)));
@@ -2078,7 +2078,7 @@ fn builtin_audio_manager_stream_volume_uses_audio_service_defaults() {
             ])),
         )
     };
-    let no_override = |name: &str| crate::native::bionic::props::get(name).is_none();
+    let no_override = |name: &str| crate::property_store::get(name).is_none();
 
     if no_override("ro.config.media_vol_steps") && no_override("ro.config.media_vol_default") {
         assert_eq!(volume(3), Some(DexExecutionResult::Int(5)));

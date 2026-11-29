@@ -1,5 +1,5 @@
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 
 use super::super::*;
 use crate::external_storage::ExternalStorageAccess;
@@ -20,6 +20,35 @@ const FILE_STREAM: &str = "Ljava/io/FileInputStream;";
 const IO_EXCEPTION: &str = "Ljava/io/IOException;";
 const OPEN_READ: i32 = 0x1;
 const OPEN_DELETE: i32 = 0x4;
+
+trait ReadExactAt {
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()>;
+}
+
+impl ReadExactAt for File {
+    fn read_exact_at(&self, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !buffer.is_empty() {
+            let read = read_at(self, buffer, offset)?;
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            buffer = &mut buffer[read..];
+            offset += read as u64;
+        }
+        Ok(())
+    }
+}
+
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buffer, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
+    }
+}
 
 pub(in crate::dex_run) struct ZipFileState {
     file: std::fs::File,

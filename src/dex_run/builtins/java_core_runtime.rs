@@ -4790,20 +4790,8 @@ fn stack_trace_element_line_number_field() -> DexFieldId {
 // cite: frameworks-base SystemClock.java#currentThreadTimeMillis
 // cite: art time_utils.cc#ThreadCpuNanoTime, CLOCK_THREAD_CPUTIME_ID
 fn thread_cpu_millis() -> Option<i64> {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
-    if result != 0 {
-        return None;
-    }
-
-    Some(
-        i64::from(now.tv_sec)
-            .saturating_mul(1000)
-            .saturating_add(i64::from(now.tv_nsec) / 1_000_000),
-    )
+    let nanos = crate::host_system::thread_cpu_nanos()?;
+    Some(i64::try_from(nanos / 1_000_000).unwrap_or(i64::MAX))
 }
 
 impl DexProgram {
@@ -4861,17 +4849,8 @@ fn process_input_stream_field() -> DexFieldId {
 fn runtime_heap_bytes() -> (i64, i64, i64) {
     const MIB: i64 = 1024 * 1024;
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    let (system_total, resident) = {
-        let memory = crate::native::bionic::host_stats::memory();
-        let task = crate::native::bionic::host_stats::task();
-        (
-            i64::try_from(memory.total).unwrap_or(0),
-            i64::try_from(task.resident_size).unwrap_or(0),
-        )
-    };
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-    let (system_total, resident) = (0, 0);
+    let system_total = i64::try_from(crate::host_system::memory().total).unwrap_or(0);
+    let resident = i64::try_from(crate::host_system::resident_bytes().unwrap_or(0)).unwrap_or(0);
 
     let max = if system_total > 0 {
         (system_total / 4).clamp(64 * MIB, 512 * MIB)

@@ -1,34 +1,17 @@
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-
-#[cfg(not(target_os = "emscripten"))]
-use rustix::fs::RenameFlags;
-use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat};
 
 use crate::fs_notify::{self, NotifiedFile};
+use crate::host_fs::{self, Dir, FileKind, OpenFlags, RenameMode};
 
 static TEMPORARY_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
-const FILE_MODE: Mode = Mode::RUSR
-    .union(Mode::WUSR)
-    .union(Mode::RGRP)
-    .union(Mode::WGRP)
-    .union(Mode::ROTH)
-    .union(Mode::WOTH);
-const DIRECTORY_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
-
 #[derive(Debug, Clone)]
 pub struct Directory {
-    fd: Arc<OwnedFd>,
+    dir: Dir,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,91 +45,88 @@ pub struct FileIdentity {
 }
 
 struct Parent {
-    directory: OwnedFd,
+    directory: Dir,
     leaf: CString,
 }
 
 impl Directory {
     pub fn open_ambient(path: &Path) -> io::Result<Self> {
-        let fd = fs::open(path, DIRECTORY_FLAGS, Mode::empty()).map_err(io::Error::from)?;
-        Ok(Self { fd: Arc::new(fd) })
+        Dir::open_ambient(path).map(|dir| Self { dir })
     }
 
     pub fn open_child(&self, name: &CStr) -> io::Result<Self> {
-        validate_leaf_component(name)?;
-        let fd = open_directory(self.fd.as_ref(), name)?;
-        Ok(Self { fd: Arc::new(fd) })
+        self.dir.open_child(name).map(|dir| Self { dir })
+    }
+
+    pub fn host(&self) -> &Dir {
+        &self.dir
+    }
+
+    pub fn unlink_child(&self, name: &CStr, directory: bool) -> io::Result<()> {
+        let target =
+            fs_notify::InodeKey::at(&self.dir, name).map(|key| (key, fs_notify::ANY_WATCH));
+        if let Some(error) = fs_notify::unsynthesized(None, target, "unlink_child") {
+            return Err(error);
+        }
+        self.dir.unlink_child(name, directory)
     }
 
     #[cfg(target_os = "emscripten")]
     pub fn identity(&self) -> io::Result<FileIdentity> {
-        fs::fstat(self.fd.as_ref())
-            .map(file_identity_from_stat)
-            .map_err(io::Error::from)
+        self.dir.identity().map(|identity| FileIdentity {
+            device: identity.volume,
+            inode: identity.index,
+        })
     }
 
     #[cfg(target_os = "emscripten")]
     pub fn child_identity(&self, name: &CStr) -> io::Result<FileIdentity> {
-        validate_leaf_component(name)?;
-        fs::statat(self.fd.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW)
-            .map(file_identity_from_stat)
-            .map_err(io::Error::from)
+        self.dir.stat_child(name).map(|stat| FileIdentity {
+            device: stat.identity.volume,
+            inode: stat.identity.index,
+        })
     }
 
     pub fn volume_stats(&self, components: &[CString]) -> io::Result<VolumeStats> {
         // cite: libcore Os.java#statvfs
-        let stat = match self.target(components)? {
-            Target::Directory(fd) => fs::fstatvfs(&fd),
-            Target::Leaf(parent) => fs::fstatvfs(&parent.directory),
-        }
-        .map_err(io::Error::from)?;
+        let stats = match self.target(components)? {
+            Target::Directory(dir) => dir.volume_stats(),
+            Target::Leaf(parent) => parent.directory.volume_stats(),
+        }?;
 
         Ok(VolumeStats {
-            block_size: stat.f_frsize,
-            total_blocks: stat.f_blocks,
-            free_blocks: stat.f_bfree,
-            available_blocks: stat.f_bavail,
+            block_size: stats.block_size,
+            total_blocks: stats.total_blocks,
+            free_blocks: stats.free_blocks,
+            available_blocks: stats.available_blocks,
         })
     }
 
     pub fn metadata(&self, components: &[CString]) -> io::Result<Metadata> {
         match self.target(components)? {
-            Target::Directory(fd) => fs::fstat(&fd)
-                .map(metadata_from_stat)
-                .map_err(io::Error::from),
-            Target::Leaf(parent) => {
-                fs::statat(&parent.directory, &parent.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                    .map(metadata_from_stat)
-                    .map_err(io::Error::from)
-            }
+            Target::Directory(dir) => dir.stat().map(metadata_from),
+            Target::Leaf(parent) => parent.directory.stat_child(&parent.leaf).map(metadata_from),
         }
     }
 
     pub fn can_access(&self, components: &[CString], write: bool) -> io::Result<bool> {
         let result = match self.target(components)? {
-            Target::Directory(fd) => directory_access(&fd, write),
+            Target::Directory(dir) => dir.can_access(write),
             Target::Leaf(parent) => {
-                let stat =
-                    match fs::statat(&parent.directory, &parent.leaf, AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(stat) => stat,
-                        Err(_) => return Ok(false),
-                    };
-                match FileType::from_raw_mode(stat.st_mode) {
-                    FileType::Symlink => return Ok(false),
-                    FileType::Directory => open_directory(&parent.directory, &parent.leaf)
-                        .and_then(|directory| directory_access(&directory, write)),
-                    _ => fs::openat(
-                        &parent.directory,
-                        &parent.leaf,
-                        if write {
-                            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC
-                        } else {
-                            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC
-                        },
-                        Mode::empty(),
-                    )
-                    .map(|_| ())
-                    .map_err(io::Error::from),
+                let stat = match parent.directory.stat_child(&parent.leaf) {
+                    Ok(stat) => stat,
+                    Err(_) => return Ok(false),
+                };
+                match stat.kind {
+                    FileKind::Symlink => return Ok(false),
+                    FileKind::Directory => parent
+                        .directory
+                        .open_child(&parent.leaf)
+                        .and_then(|directory| directory.can_access(write)),
+                    _ => parent
+                        .directory
+                        .open_child_file(&parent.leaf, access_flags(write))
+                        .map(|_| ()),
                 }
             }
         };
@@ -168,16 +148,12 @@ impl Directory {
 
     pub fn open_read(&self, components: &[CString]) -> io::Result<NotifiedFile> {
         let parent = self.parent(components)?;
-        let opening = fs_notify::Opening::begin(parent.directory.as_fd(), &parent.leaf);
-        let fd = fs::openat(
-            &parent.directory,
-            &parent.leaf,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        let hold = fs_notify::Hold::open(opening, fd.as_fd(), false);
-        Ok(NotifiedFile::new(File::from(fd), hold))
+        let opening = fs_notify::Opening::begin(&parent.directory, &parent.leaf);
+        let handle = parent
+            .directory
+            .open_child_file(&parent.leaf, OpenFlags::READ.union(OpenFlags::NOFOLLOW))?;
+        let hold = fs_notify::Hold::open(opening, &handle, false);
+        Ok(NotifiedFile::new(handle.into_file(), hold))
     }
 
     pub fn read(&self, components: &[CString]) -> io::Result<Vec<u8>> {
@@ -188,26 +164,41 @@ impl Directory {
     }
 
     pub fn open_truncate(&self, components: &[CString]) -> io::Result<NotifiedFile> {
-        self.open_write(components, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC)
+        self.open_write(
+            components,
+            OpenFlags::WRITE
+                .union(OpenFlags::CREATE)
+                .union(OpenFlags::TRUNCATE),
+        )
     }
 
     pub fn open_append(&self, components: &[CString]) -> io::Result<NotifiedFile> {
-        self.open_write(components, OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND)
+        self.open_write(
+            components,
+            OpenFlags::WRITE
+                .union(OpenFlags::CREATE)
+                .union(OpenFlags::APPEND),
+        )
     }
 
     pub fn create_new(&self, components: &[CString]) -> io::Result<NotifiedFile> {
-        self.open_write(components, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)
+        self.open_write(
+            components,
+            OpenFlags::WRITE
+                .union(OpenFlags::CREATE)
+                .union(OpenFlags::EXCLUSIVE),
+        )
     }
 
     pub fn mkdir(&self, components: &[CString]) -> io::Result<()> {
         let parent = self.parent(components)?;
-        fs::mkdirat(&parent.directory, &parent.leaf, DIRECTORY_MODE).map_err(io::Error::from)?;
-        fs_notify::created(parent.directory.as_fd(), &parent.leaf, true);
+        parent.directory.mkdir_child(&parent.leaf)?;
+        fs_notify::created(&parent.directory, &parent.leaf, true);
         Ok(())
     }
 
     pub fn mkdir_all(&self, components: &[CString]) -> io::Result<bool> {
-        let mut directories = vec![duplicate(self.fd.as_ref())?];
+        let mut directories = vec![self.dir.duplicate()?];
         let mut created = false;
         for component in components {
             validate_path_component(component)?;
@@ -220,18 +211,18 @@ impl Directory {
             }
 
             let parent = directories.last().expect("root capability is retained");
-            let child = match open_directory(parent, component) {
+            let child = match parent.open_child(component) {
                 Ok(child) => child,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    match fs::mkdirat(parent, component, DIRECTORY_MODE) {
+                    match parent.mkdir_child(component) {
                         Ok(()) => {
                             created = true;
-                            fs_notify::created(parent.as_fd(), component, true);
+                            fs_notify::created(parent, component, true);
                         }
-                        Err(rustix::io::Errno::EXIST) => {}
-                        Err(error) => return Err(io::Error::from(error)),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
                     }
-                    open_directory(parent, component)?
+                    parent.open_child(component)?
                 }
                 Err(error) => return Err(error),
             };
@@ -242,36 +233,24 @@ impl Directory {
     }
 
     pub fn clear_write_permission(&self, components: &[CString]) -> io::Result<()> {
-        let without_write = |stat: Stat| {
-            Mode::from_raw_mode(stat.st_mode as _) & !(Mode::WUSR | Mode::WGRP | Mode::WOTH)
-        };
         match self.target(components)? {
-            Target::Directory(fd) => {
-                let stat = fs::fstat(&fd).map_err(io::Error::from)?;
-                fs::fchmod(&fd, without_write(stat)).map_err(io::Error::from)
-            }
+            Target::Directory(dir) => dir.set_readonly(true),
             Target::Leaf(parent) => {
-                let stat = fs::statat(&parent.directory, &parent.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(io::Error::from)?;
-                if FileType::from_raw_mode(stat.st_mode as _) == FileType::Symlink {
+                let stat = parent.directory.stat_child(&parent.leaf)?;
+                if stat.kind == FileKind::Symlink {
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
-                chmod_leaf_without_following(&parent.directory, &parent.leaf, without_write(stat))
+                parent.directory.set_child_readonly(&parent.leaf, true)
             }
         }
     }
 
     pub fn remove(&self, components: &[CString]) -> io::Result<()> {
         let parent = self.parent(components)?;
-        let stat = fs::statat(&parent.directory, &parent.leaf, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)?;
-        let flags = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-            AtFlags::REMOVEDIR
-        } else {
-            AtFlags::empty()
-        };
-        let removal = fs_notify::Removal::prepare(parent.directory.as_fd(), &parent.leaf);
-        fs::unlinkat(&parent.directory, &parent.leaf, flags).map_err(io::Error::from)?;
+        let stat = parent.directory.stat_child(&parent.leaf)?;
+        let directory = stat.kind == FileKind::Directory;
+        let removal = fs_notify::Removal::prepare(&parent.directory, &parent.leaf);
+        parent.directory.unlink_child(&parent.leaf, directory)?;
         if let Some(removal) = removal {
             removal.finish();
         }
@@ -287,14 +266,14 @@ impl Directory {
         let from = self.parent(from_components)?;
         let to = to.parent(to_components)?;
         let rename = fs_notify::Rename::prepare(
-            from.directory.as_fd(),
+            &from.directory,
             &from.leaf,
-            to.directory.as_fd(),
+            &to.directory,
             &to.leaf,
             false,
         );
-        fs::renameat(&from.directory, &from.leaf, &to.directory, &to.leaf)
-            .map_err(io::Error::from)?;
+        from.directory
+            .rename_child(&from.leaf, &to.directory, &to.leaf, RenameMode::Replace)?;
         rename.finish();
         Ok(())
     }
@@ -308,61 +287,28 @@ impl Directory {
         let from = self.parent(from_components)?;
         let to = to.parent(to_components)?;
         let rename = fs_notify::Rename::prepare(
-            from.directory.as_fd(),
-            &from.leaf,
-            to.directory.as_fd(),
-            &to.leaf,
-            false,
-        );
-        #[cfg(not(target_os = "emscripten"))]
-        fs::renameat_with(
             &from.directory,
             &from.leaf,
             &to.directory,
             &to.leaf,
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(io::Error::from)?;
-        #[cfg(target_os = "emscripten")]
-        match fs::statat(&to.directory, &to.leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
-            Err(rustix::io::Errno::NOENT) => {
-                fs::renameat(&from.directory, &from.leaf, &to.directory, &to.leaf)
-                    .map_err(io::Error::from)?
-            }
-            Err(error) => return Err(io::Error::from(error)),
-        }
+            false,
+        );
+        from.directory
+            .rename_child(&from.leaf, &to.directory, &to.leaf, RenameMode::NoReplace)?;
         rename.finish();
         Ok(())
     }
 
     pub fn read_dir_names(&self, components: &[CString]) -> io::Result<Vec<String>> {
-        let directory = self.open_directory_path(components)?;
-        // cite: bionic fcntl.cpp#F_DUPFD_CLOEXEC
-        // cite: bionic open.cpp#openat
-        let directory = fs::openat(&directory, c".", DIRECTORY_FLAGS, Mode::empty())
-            .map_err(io::Error::from)?;
-        let mut entries = Dir::new(directory).map_err(io::Error::from)?;
-        let mut names = Vec::new();
-        for entry in &mut entries {
-            let entry = entry.map_err(io::Error::from)?;
-            let bytes = entry.file_name().to_bytes();
-            if matches!(bytes, b"." | b"..") {
-                continue;
-            }
-            if let Ok(name) = std::str::from_utf8(bytes) {
-                names.push(name.to_owned());
-            }
-        }
-        Ok(names)
+        self.open_directory_path(components)?.read_dir_names()
     }
 
     pub fn atomic_replace(&self, components: &[CString], bytes: &[u8]) -> io::Result<()> {
         let parent = self.parent(components)?;
-        let target = fs_notify::InodeKey::at(parent.directory.as_fd(), &parent.leaf)
+        let target = fs_notify::InodeKey::at(&parent.directory, &parent.leaf)
             .map(|key| (key, fs_notify::ANY_WATCH));
         if let Some(error) =
-            fs_notify::unsynthesized(Some(parent.directory.as_fd()), target, "atomic_replace")
+            fs_notify::unsynthesized(Some(&parent.directory), target, "atomic_replace")
         {
             return Err(error);
         }
@@ -373,22 +319,17 @@ impl Directory {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            fs::renameat(
-                &parent.directory,
+            parent.directory.rename_child(
                 &temporary_name,
                 &parent.directory,
                 &parent.leaf,
+                RenameMode::Replace,
             )
-            .map_err(io::Error::from)
         })();
         if result.is_err() {
-            let _ = fs::unlinkat(&parent.directory, &temporary_name, AtFlags::empty());
+            let _ = parent.directory.unlink_child(&temporary_name, false);
         }
         result
-    }
-
-    pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.fd.as_fd()
     }
 
     pub fn parent_and_leaf(
@@ -398,46 +339,16 @@ impl Directory {
         match self.target(components)? {
             Target::Leaf(parent) => Ok((
                 Directory {
-                    fd: Arc::new(parent.directory),
+                    dir: parent.directory,
                 },
                 Some(parent.leaf),
             )),
-            Target::Directory(fd) => Ok((Directory { fd: Arc::new(fd) }, None)),
+            Target::Directory(dir) => Ok((Directory { dir }, None)),
         }
-    }
-
-    pub fn open_leaf(&self, name: &CStr, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
-        validate_leaf_component(name)?;
-        fs::openat(self.fd.as_ref(), name, flags, mode).map_err(io::Error::from)
-    }
-
-    pub fn open_leaf_reporting_creation(
-        &self,
-        name: &CStr,
-        flags: OFlags,
-        mode: Mode,
-    ) -> io::Result<(OwnedFd, bool)> {
-        validate_leaf_component(name)?;
-        open_reporting_creation(self.fd.as_ref(), name, flags, mode)
-    }
-
-    pub fn unlink_leaf(&self, name: &CStr) -> io::Result<()> {
-        validate_leaf_component(name)?;
-        let target =
-            fs_notify::InodeKey::at(self.fd.as_fd(), name).map(|key| (key, fs_notify::ANY_WATCH));
-        if let Some(error) = fs_notify::unsynthesized(None, target, "unlink_leaf") {
-            return Err(error);
-        }
-        fs::unlinkat(self.fd.as_ref(), name, AtFlags::empty()).map_err(io::Error::from)
-    }
-
-    pub fn stat_leaf(&self, name: &CStr) -> io::Result<Stat> {
-        validate_leaf_component(name)?;
-        fs::statat(self.fd.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)
     }
 
     pub fn sync(&self) -> io::Result<()> {
-        fs::fsync(self.fd.as_ref()).map_err(io::Error::from)
+        self.dir.sync()
     }
 
     pub fn parent_directory_and_leaf(
@@ -447,38 +358,35 @@ impl Directory {
         let parent = self.parent(components)?;
         Ok((
             Directory {
-                fd: Arc::new(parent.directory),
+                dir: parent.directory,
             },
             parent.leaf,
         ))
     }
 
-    fn open_write(&self, components: &[CString], flags: OFlags) -> io::Result<NotifiedFile> {
+    fn open_write(&self, components: &[CString], flags: OpenFlags) -> io::Result<NotifiedFile> {
         let parent = self.parent(components)?;
-        let opening = fs_notify::Opening::begin(parent.directory.as_fd(), &parent.leaf);
-        let (fd, created) = open_reporting_creation(
-            &parent.directory,
-            &parent.leaf,
-            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            FILE_MODE,
-        )?;
+        let opening = fs_notify::Opening::begin(&parent.directory, &parent.leaf);
+        let (handle, created) = parent
+            .directory
+            .open_child_file_reporting_creation(&parent.leaf, flags.union(OpenFlags::NOFOLLOW))?;
         if created {
-            fs_notify::created(parent.directory.as_fd(), &parent.leaf, false);
+            fs_notify::created(&parent.directory, &parent.leaf, false);
         }
-        let hold = fs_notify::Hold::open(opening, fd.as_fd(), true);
-        Ok(NotifiedFile::new(File::from(fd), hold))
+        let hold = fs_notify::Hold::open(opening, &handle, true);
+        Ok(NotifiedFile::new(handle.into_file(), hold))
     }
 
     pub fn inode_key(&self, components: &[CString]) -> io::Result<fs_notify::InodeKey> {
         match self.target(components)? {
-            Target::Directory(fd) => fs_notify::InodeKey::of(fd),
-            Target::Leaf(parent) => fs_notify::InodeKey::at(parent.directory.as_fd(), &parent.leaf)
+            Target::Directory(dir) => fs_notify::InodeKey::of(&dir),
+            Target::Leaf(parent) => fs_notify::InodeKey::at(&parent.directory, &parent.leaf)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)),
         }
     }
 
-    fn open_directory_path(&self, components: &[CString]) -> io::Result<OwnedFd> {
-        let mut directories = vec![duplicate(self.fd.as_ref())?];
+    fn open_directory_path(&self, components: &[CString]) -> io::Result<Dir> {
+        let mut directories = vec![self.dir.duplicate()?];
         for component in components {
             validate_path_component(component)?;
             if component.as_bytes() == b".." {
@@ -489,7 +397,7 @@ impl Directory {
                 continue;
             }
             let parent = directories.last().expect("root capability is retained");
-            directories.push(open_directory(parent, component)?);
+            directories.push(parent.open_child(component)?);
         }
         Ok(directories.pop().expect("root capability is retained"))
     }
@@ -505,7 +413,7 @@ impl Directory {
     }
 
     fn target(&self, components: &[CString]) -> io::Result<Target> {
-        let mut directories = vec![duplicate(self.fd.as_ref())?];
+        let mut directories = vec![self.dir.duplicate()?];
         for (index, component) in components.iter().enumerate() {
             validate_path_component(component)?;
             if component.as_bytes() == b".." {
@@ -524,7 +432,7 @@ impl Directory {
             }
 
             let parent = directories.last().expect("root capability is retained");
-            directories.push(open_directory(parent, component)?);
+            directories.push(parent.open_child(component)?);
         }
 
         Ok(Target::Directory(
@@ -533,40 +441,55 @@ impl Directory {
     }
 }
 
+#[cfg(unix)]
+impl Directory {
+    pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.dir.as_fd()
+    }
+
+    pub fn open_leaf(
+        &self,
+        name: &CStr,
+        flags: rustix::fs::OFlags,
+        mode: rustix::fs::Mode,
+    ) -> io::Result<std::os::fd::OwnedFd> {
+        self.dir.open_leaf(name, flags, mode)
+    }
+
+    pub fn open_leaf_reporting_creation(
+        &self,
+        name: &CStr,
+        flags: rustix::fs::OFlags,
+        mode: rustix::fs::Mode,
+    ) -> io::Result<(std::os::fd::OwnedFd, bool)> {
+        self.dir.open_leaf_reporting_creation(name, flags, mode)
+    }
+
+    pub fn unlink_leaf(&self, name: &CStr) -> io::Result<()> {
+        let target =
+            fs_notify::InodeKey::at(&self.dir, name).map(|key| (key, fs_notify::ANY_WATCH));
+        if let Some(error) = fs_notify::unsynthesized(None, target, "unlink_leaf") {
+            return Err(error);
+        }
+        self.dir.unlink_leaf(name)
+    }
+
+    pub fn stat_leaf(&self, name: &CStr) -> io::Result<rustix::fs::Stat> {
+        self.dir.stat_leaf(name)
+    }
+}
+
 enum Target {
-    Directory(OwnedFd),
+    Directory(Dir),
     Leaf(Parent),
 }
 
-fn open_reporting_creation(
-    parent: impl AsFd,
-    name: &CStr,
-    flags: OFlags,
-    mode: Mode,
-) -> io::Result<(OwnedFd, bool)> {
-    if !flags.contains(OFlags::CREATE) || flags.contains(OFlags::EXCL) {
-        let fd = fs::openat(&parent, name, flags, mode).map_err(io::Error::from)?;
-        return Ok((fd, flags.contains(OFlags::CREATE)));
+fn access_flags(write: bool) -> OpenFlags {
+    if write {
+        OpenFlags::WRITE.union(OpenFlags::NOFOLLOW)
+    } else {
+        OpenFlags::READ.union(OpenFlags::NOFOLLOW)
     }
-    let existing_flags = flags.difference(OFlags::CREATE);
-    loop {
-        match fs::openat(&parent, name, flags | OFlags::EXCL, mode) {
-            Ok(fd) => return Ok((fd, true)),
-            Err(rustix::io::Errno::EXIST) => {
-                match fs::openat(&parent, name, existing_flags, mode) {
-                    Ok(fd) => return Ok((fd, false)),
-                    Err(rustix::io::Errno::NOENT) => continue,
-                    Err(error) => return Err(io::Error::from(error)),
-                }
-            }
-            Err(error) => return Err(io::Error::from(error)),
-        }
-    }
-}
-
-fn open_directory(parent: impl AsFd, name: &CStr) -> io::Result<OwnedFd> {
-    validate_leaf_component(name)?;
-    fs::openat(parent, name, DIRECTORY_FLAGS, Mode::empty()).map_err(io::Error::from)
 }
 
 fn validate_path_component(component: &CStr) -> io::Result<()> {
@@ -577,61 +500,24 @@ fn validate_path_component(component: &CStr) -> io::Result<()> {
 }
 
 fn validate_leaf_component(component: &CStr) -> io::Result<()> {
-    let bytes = component.to_bytes();
-    if bytes.is_empty() || matches!(bytes, b"." | b"..") || bytes.contains(&b'/') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "directory capability requires one relative path component",
-        ));
-    }
-    Ok(())
+    host_fs::validate_leaf(component)
 }
 
-fn directory_access(directory: impl AsFd, write: bool) -> io::Result<()> {
-    fs::accessat(
-        directory,
-        c".",
-        if write {
-            rustix::fs::Access::WRITE_OK
-        } else {
-            rustix::fs::Access::READ_OK
-        },
-        AtFlags::empty(),
-    )
-    .map_err(io::Error::from)
-}
-
-fn duplicate(fd: impl AsFd) -> io::Result<OwnedFd> {
-    rustix::io::fcntl_dupfd_cloexec(fd, 0).map_err(io::Error::from)
-}
-
-fn metadata_from_stat(stat: Stat) -> Metadata {
-    let kind = match FileType::from_raw_mode(stat.st_mode) {
-        FileType::RegularFile => MetadataKind::File,
-        FileType::Directory => MetadataKind::Directory,
-        FileType::Symlink => MetadataKind::Symlink,
-        _ => MetadataKind::Other,
+fn metadata_from(stat: host_fs::Stat) -> Metadata {
+    let kind = match stat.kind {
+        FileKind::File => MetadataKind::File,
+        FileKind::Directory => MetadataKind::Directory,
+        FileKind::Symlink => MetadataKind::Symlink,
+        FileKind::Other => MetadataKind::Other,
     };
-    let modified_millis = i128::from(stat.st_mtime)
-        .saturating_mul(1000)
-        .saturating_add(i128::from(stat.st_mtime_nsec) / 1_000_000)
-        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
     Metadata {
         kind,
-        len: stat.st_size.max(0) as u64,
-        modified_millis,
+        len: stat.len,
+        modified_millis: stat.modified_millis,
     }
 }
 
-#[cfg(target_os = "emscripten")]
-fn file_identity_from_stat(stat: Stat) -> FileIdentity {
-    FileIdentity {
-        device: stat.st_dev as u64,
-        inode: stat.st_ino as u64,
-    }
-}
-
-fn create_temporary(parent: &OwnedFd, destination: &CStr) -> io::Result<(CString, File)> {
+fn create_temporary(parent: &Dir, destination: &CStr) -> io::Result<(CString, File)> {
     for _ in 0..128 {
         let sequence = TEMPORARY_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let name = CString::new(format!(
@@ -640,15 +526,14 @@ fn create_temporary(parent: &OwnedFd, destination: &CStr) -> io::Result<(CString
             std::process::id()
         ))
         .expect("generated temporary filename has no NUL");
-        match fs::openat(
-            parent,
-            &name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            FILE_MODE,
-        ) {
-            Ok(fd) => return Ok((name, File::from(fd))),
-            Err(rustix::io::Errno::EXIST) => {}
-            Err(error) => return Err(io::Error::from(error)),
+        let flags = OpenFlags::WRITE
+            .union(OpenFlags::CREATE)
+            .union(OpenFlags::EXCLUSIVE)
+            .union(OpenFlags::NOFOLLOW);
+        match parent.open_child_file(&name, flags) {
+            Ok(handle) => return Ok((name, handle.into_file())),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
     }
 
@@ -668,55 +553,11 @@ fn path_escape_error() -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
 
     static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    #[test]
-    fn openat_truncate_stays_in_held_parent_after_path_swap() {
-        let fixture = Fixture::new("truncate_parent_swap");
-        fs::create_dir(fixture.root.join("inside")).unwrap();
-        fs::write(fixture.root.join("inside/value"), b"inside").unwrap();
-        fs::create_dir(fixture.root.join("outside")).unwrap();
-        fs::write(fixture.root.join("outside/value"), b"outside").unwrap();
-        let root = Directory::open_ambient(&fixture.root).unwrap();
-        let held = root.open_child(cstr("inside")).unwrap();
-
-        fs::rename(fixture.root.join("inside"), fixture.root.join("moved")).unwrap();
-        symlink(fixture.root.join("outside"), fixture.root.join("inside")).unwrap();
-        held.open_truncate(&[cstring("value")]).unwrap();
-
-        assert_eq!(fs::read(fixture.root.join("moved/value")).unwrap(), b"");
-        assert_eq!(
-            fs::read(fixture.root.join("outside/value")).unwrap(),
-            b"outside"
-        );
-    }
-
-    #[test]
-    fn openat_truncate_rejects_a_final_symlink() {
-        let fixture = Fixture::new("truncate_leaf_symlink");
-        fs::create_dir(fixture.root.join("inside")).unwrap();
-        fs::create_dir(fixture.root.join("outside")).unwrap();
-        fs::write(fixture.root.join("outside/value"), b"outside").unwrap();
-        symlink(
-            fixture.root.join("outside/value"),
-            fixture.root.join("inside/value"),
-        )
-        .unwrap();
-        let root = Directory::open_ambient(&fixture.root).unwrap();
-
-        assert!(root
-            .open_truncate(&[cstring("inside"), cstring("value")])
-            .is_err());
-        assert_eq!(
-            fs::read(fixture.root.join("outside/value")).unwrap(),
-            b"outside"
-        );
-    }
 
     #[test]
     fn read_dir_names_on_the_capability_root_is_repeatable() {
@@ -757,21 +598,120 @@ mod tests {
         assert!(held
             .open_truncate(&[cstring(absolute.to_str().unwrap())])
             .is_err());
-        let raw_escape = cstring("../outside/raw");
-        assert!(held
-            .open_leaf(&raw_escape, OFlags::WRONLY | OFlags::CREATE, FILE_MODE,)
-            .is_err());
 
         assert_eq!(
             fs::read(fixture.root.join("outside/value")).unwrap(),
             b"outside"
         );
-        assert!(!fixture.root.join("outside/raw").exists());
         assert!(!absolute.exists());
     }
 
     #[test]
+    fn rename_noreplace_preserves_a_concurrent_destination() {
+        let fixture = Fixture::new("rename_noreplace");
+        fs::write(fixture.root.join("source"), b"source").unwrap();
+        fs::write(fixture.root.join("destination"), b"destination").unwrap();
+        let root = Directory::open_ambient(&fixture.root).unwrap();
+
+        let error = root
+            .rename_noreplace(&[cstring("source")], &root, &[cstring("destination")])
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(fixture.root.join("source")).unwrap(), b"source");
+        assert_eq!(
+            fs::read(fixture.root.join("destination")).unwrap(),
+            b"destination"
+        );
+    }
+
+    #[test]
+    fn atomic_replace_writes_the_new_bytes_and_leaves_no_temporary() {
+        let fixture = Fixture::new("atomic_replace");
+        fs::create_dir_all(fixture.root.join("preferences")).unwrap();
+        fs::write(fixture.root.join("preferences/store"), b"old").unwrap();
+        let root = Directory::open_ambient(&fixture.root).unwrap();
+
+        root.atomic_replace(&[cstring("preferences"), cstring("store")], b"new")
+            .unwrap();
+
+        assert_eq!(
+            fs::read(fixture.root.join("preferences/store")).unwrap(),
+            b"new"
+        );
+        let mut names = root.read_dir_names(&[cstring("preferences")]).unwrap();
+        names.sort();
+        assert_eq!(names, vec!["store".to_owned()]);
+    }
+
+    #[test]
+    fn mkdir_all_creates_nested_directories_once() {
+        let fixture = Fixture::new("mkdir_all");
+        let root = Directory::open_ambient(&fixture.root).unwrap();
+
+        assert!(root
+            .mkdir_all(&[cstring("created"), cstring("nested")])
+            .unwrap());
+        assert!(fixture.root.join("created/nested").is_dir());
+        assert!(!root
+            .mkdir_all(&[cstring("created"), cstring("nested")])
+            .unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openat_truncate_stays_in_held_parent_after_path_swap() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("truncate_parent_swap");
+        fs::create_dir(fixture.root.join("inside")).unwrap();
+        fs::write(fixture.root.join("inside/value"), b"inside").unwrap();
+        fs::create_dir(fixture.root.join("outside")).unwrap();
+        fs::write(fixture.root.join("outside/value"), b"outside").unwrap();
+        let root = Directory::open_ambient(&fixture.root).unwrap();
+        let held = root.open_child(cstr("inside")).unwrap();
+
+        fs::rename(fixture.root.join("inside"), fixture.root.join("moved")).unwrap();
+        symlink(fixture.root.join("outside"), fixture.root.join("inside")).unwrap();
+        held.open_truncate(&[cstring("value")]).unwrap();
+
+        assert_eq!(fs::read(fixture.root.join("moved/value")).unwrap(), b"");
+        assert_eq!(
+            fs::read(fixture.root.join("outside/value")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openat_truncate_rejects_a_final_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("truncate_leaf_symlink");
+        fs::create_dir(fixture.root.join("inside")).unwrap();
+        fs::create_dir(fixture.root.join("outside")).unwrap();
+        fs::write(fixture.root.join("outside/value"), b"outside").unwrap();
+        symlink(
+            fixture.root.join("outside/value"),
+            fixture.root.join("inside/value"),
+        )
+        .unwrap();
+        let root = Directory::open_ambient(&fixture.root).unwrap();
+
+        assert!(root
+            .open_truncate(&[cstring("inside"), cstring("value")])
+            .is_err());
+        assert_eq!(
+            fs::read(fixture.root.join("outside/value")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn mkdirat_and_unlinkat_stay_in_held_parent() {
+        use std::os::unix::fs::symlink;
+
         let fixture = Fixture::new("mkdir_unlink_parent_swap");
         fs::create_dir(fixture.root.join("inside")).unwrap();
         fs::write(fixture.root.join("inside/remove"), b"inside").unwrap();
@@ -794,8 +734,11 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn renameat_uses_both_held_parents_after_path_swaps() {
+        use std::os::unix::fs::symlink;
+
         let fixture = Fixture::new("rename_parent_swap");
         for name in [
             "source",
@@ -847,27 +790,11 @@ mod tests {
         assert!(!fixture.root.join("outside_destination/renamed").exists());
     }
 
-    #[test]
-    fn renameat_noreplace_preserves_a_concurrent_destination() {
-        let fixture = Fixture::new("rename_noreplace");
-        fs::write(fixture.root.join("source"), b"source").unwrap();
-        fs::write(fixture.root.join("destination"), b"destination").unwrap();
-        let root = Directory::open_ambient(&fixture.root).unwrap();
-
-        let error = root
-            .rename_noreplace(&[cstring("source")], &root, &[cstring("destination")])
-            .unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(fixture.root.join("source")).unwrap(), b"source");
-        assert_eq!(
-            fs::read(fixture.root.join("destination")).unwrap(),
-            b"destination"
-        );
-    }
-
+    #[cfg(unix)]
     #[test]
     fn atomic_replace_and_mkdir_all_stay_in_held_root_after_path_swap() {
+        use std::os::unix::fs::symlink;
+
         let fixture = Fixture::new("atomic_replace_root_swap");
         fs::create_dir_all(fixture.root.join("inside/preferences")).unwrap();
         fs::create_dir_all(fixture.root.join("outside/preferences")).unwrap();
@@ -930,21 +857,4 @@ mod tests {
             let _ = fs::remove_dir_all(&self.root);
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn chmod_leaf_without_following(directory: &OwnedFd, leaf: &CStr, mode: Mode) -> io::Result<()> {
-    fs::chmodat(directory, leaf, mode, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn chmod_leaf_without_following(directory: &OwnedFd, leaf: &CStr, mode: Mode) -> io::Result<()> {
-    let file = fs::openat(
-        directory,
-        leaf,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
-    fs::fchmod(&file, mode).map_err(io::Error::from)
 }

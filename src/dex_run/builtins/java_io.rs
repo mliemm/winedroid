@@ -1477,7 +1477,7 @@ impl DexProgram {
             Ok(file) => file,
             Err(error) => {
                 let exception =
-                    self.file_not_found_exception_for_path(&guest_path, &error.to_string());
+                    self.file_not_found_exception_for_path(&guest_path, &crate::guest_errno::describe(&error));
                 return Some(DexExecutionResult::Throw(exception));
             }
         };
@@ -1554,10 +1554,10 @@ impl DexProgram {
 
         // cite: libcore IoBridge.java#open
         let file = path.open_read().map_err(|error| {
-            self.file_not_found_exception_for_path(guest_path, &error.to_string())
+            self.file_not_found_exception_for_path(guest_path, &crate::guest_errno::describe(&error))
         })?;
         let metadata = file.metadata().map_err(|error| {
-            self.file_not_found_exception_for_path(guest_path, &error.to_string())
+            self.file_not_found_exception_for_path(guest_path, &crate::guest_errno::describe(&error))
         })?;
         if metadata.is_dir() {
             return Err(self.file_not_found_exception_for_path(guest_path, "Is a directory"));
@@ -2156,7 +2156,7 @@ impl DexProgram {
             Ok(file) => file,
             Err(error) => {
                 let exception =
-                    self.file_not_found_exception_for_path(&guest_path, &error.to_string());
+                    self.file_not_found_exception_for_path(&guest_path, &crate::guest_errno::describe(&error));
                 return Some(DexExecutionResult::Throw(exception));
             }
         };
@@ -2234,7 +2234,9 @@ impl DexProgram {
         let bytes = if guest_path == "/proc/self/cmdline"
             || guest_path == format!("/proc/{BOOTSTRAP_PROCESS_ID}/cmdline")
         {
-            crate::native::bionic::proc_process::cmdline_for_name(&self.bootstrap_process_name())
+            let mut cmdline = self.bootstrap_process_name().into_bytes();
+            cmdline.push(0);
+            cmdline
         } else {
             let path =
                 match self.resolved_guest_path_result(&guest_path, ExternalStorageAccess::Read) {
@@ -2254,7 +2256,7 @@ impl DexProgram {
                 Ok(file) => self.hold_file(&invocation.arguments[0], file),
                 Err(error) => {
                     return Some(DexExecutionResult::Throw(
-                        self.file_not_found_exception_for_path(&guest_path, &error.to_string()),
+                        self.file_not_found_exception_for_path(&guest_path, &crate::guest_errno::describe(&error)),
                     ));
                 }
             }

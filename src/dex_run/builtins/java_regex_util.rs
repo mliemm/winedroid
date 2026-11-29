@@ -285,8 +285,7 @@ impl DexProgram {
             // cite: libcore SecureRandom.java#SecureRandom
             let invocation = invocation?;
             let mut seed = [0u8; 8];
-            std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").ok()?, &mut seed)
-                .ok()?;
+            crate::host_system::random_bytes(&mut seed).ok()?;
             let seeded = DexInvocation {
                 arguments: smallvec::smallvec![
                     invocation.arguments.first()?.clone(),

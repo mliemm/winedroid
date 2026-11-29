@@ -1624,7 +1624,7 @@ fn libcore_closeable_close_dispatches_to_the_receiver_class_and_releases_the_wri
     let watched = crate::capability_fs::Directory::open_ambient(&directory).unwrap();
     let wd = instance
         .add_watch(
-            crate::fs_notify::InodeKey::of(watched.as_fd()).unwrap(),
+            crate::fs_notify::InodeKey::of(watched.host()).unwrap(),
             crate::fs_notify::WIRED_EVENTS,
         )
         .unwrap();
@@ -1733,10 +1733,10 @@ fn libcore_file_channel_impl_close_closes_the_parent_stream_and_releases_its_des
         (guest, channel)
     };
     let watch = |name: &str, mask: u32| {
-        let host = fs::File::open(directory.join(name)).expect("watched file");
-        instance
-            .add_watch(crate::fs_notify::InodeKey::of(&host).unwrap(), mask)
-            .unwrap()
+        let watched = crate::capability_fs::Directory::open_ambient(&directory).unwrap();
+        let leaf = std::ffi::CString::new(name).unwrap();
+        let key = crate::fs_notify::InodeKey::at(watched.host(), &leaf).expect("watched file");
+        instance.add_watch(key, mask).unwrap()
     };
 
     for (class, name, mode) in [
@@ -3373,6 +3373,7 @@ fn libcore_file_create_temp_file_creates_a_unique_random_name_in_the_directory()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn libcore_file_set_read_only_clears_every_write_bit() {
     // cite: libcore File.java#setReadOnly
@@ -3797,6 +3798,7 @@ fn libcore_file_input_stream_and_its_channel_share_one_file_position() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn libcore_file_set_read_only_never_changes_a_symlink_target() {
     // cite: libcore UnixFileSystem_md.c#Java_java_io_UnixFileSystem_setReadOnly0
@@ -4865,3 +4867,4 @@ fn builtin_closeable_close_dispatches_to_concrete_reader_close() {
         Some(DexExecutionResult::Void)
     );
 }
+

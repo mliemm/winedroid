@@ -3,13 +3,11 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use rustix::fs::{AtFlags, FileType, Stat};
+use crate::host_fs::{Dir, FileHandle, FileIdentity, FileKind, Stat};
 
 // cite: bionic inotify.h#IN_CLOSE_WRITE, IN_CREATE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR, IN_ALL_EVENTS
 pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
@@ -39,27 +37,31 @@ pub struct InodeKey {
 }
 
 impl InodeKey {
-    pub fn of(fd: impl AsFd) -> io::Result<Self> {
-        rustix::fs::fstat(fd)
-            .map(Self::from_stat)
-            .map_err(io::Error::from)
+    pub fn of(dir: &Dir) -> io::Result<Self> {
+        dir.identity().map(Self::from_identity)
     }
 
-    pub fn at(parent: BorrowedFd<'_>, leaf: &CStr) -> Option<Self> {
-        rustix::fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW)
-            .ok()
-            .map(Self::from_stat)
+    pub fn of_file(file: &FileHandle) -> io::Result<Self> {
+        file.identity().map(Self::from_identity)
+    }
+
+    pub fn at(parent: &Dir, leaf: &CStr) -> Option<Self> {
+        parent.stat_child(leaf).ok().map(|stat| Self::from_identity(stat.identity))
     }
 
     pub fn from_raw(device: u64, inode: u64) -> Self {
         Self { device, inode }
     }
 
-    fn from_stat(stat: Stat) -> Self {
+    fn from_identity(identity: FileIdentity) -> Self {
         Self {
-            device: stat.st_dev as u64,
-            inode: stat.st_ino as u64,
+            device: identity.volume,
+            inode: identity.index,
         }
+    }
+
+    fn from_stat(stat: Stat) -> Self {
+        Self::from_identity(stat.identity)
     }
 }
 
@@ -191,7 +193,7 @@ impl Names {
                 parent,
                 leaf: leaf.to_owned(),
                 file,
-                directory: FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+                directory: stat.kind == FileKind::Directory,
                 unlinked: None,
                 orphan: false,
             },
@@ -307,7 +309,7 @@ pub struct Opening {
 }
 
 impl Opening {
-    pub fn begin(parent: BorrowedFd<'_>, leaf: &CStr) -> Option<Self> {
+    pub fn begin(parent: &Dir, leaf: &CStr) -> Option<Self> {
         let parent = InodeKey::of(parent).ok()?;
         let id = next_id();
         names().openings.insert(
@@ -321,8 +323,8 @@ impl Opening {
         Some(Self { id })
     }
 
-    pub fn opened(self, file: BorrowedFd<'_>, close_write: bool) -> Option<Hold> {
-        let stat = rustix::fs::fstat(file).ok();
+    pub fn opened(self, file: &FileHandle, close_write: bool) -> Option<Hold> {
+        let stat = file.stat().ok();
         self.finish(stat, close_write)
     }
 
@@ -351,20 +353,20 @@ pub struct Hold {
 }
 
 impl Hold {
-    pub fn open(opening: Option<Opening>, file: BorrowedFd<'_>, close_write: bool) -> Option<Self> {
+    pub fn open(opening: Option<Opening>, file: &FileHandle, close_write: bool) -> Option<Self> {
         opening?.opened(file, close_write)
     }
 
-    pub fn at(parent: BorrowedFd<'_>, leaf: &CStr) -> Option<Self> {
+    pub fn at(parent: &Dir, leaf: &CStr) -> Option<Self> {
         let opening = Opening::begin(parent, leaf)?;
-        let stat = rustix::fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW).ok();
+        let stat = parent.stat_child(leaf).ok();
         opening.finish(stat, false)
     }
 
     pub fn for_host_path(path: &Path) -> Option<Self> {
-        let parent = File::open(path.parent()?).ok()?;
-        let leaf = CString::new(path.file_name()?.as_bytes()).ok()?;
-        Self::at(parent.as_fd(), &leaf)
+        let parent = Dir::open_ambient(path.parent()?).ok()?;
+        let leaf = CString::new(path.file_name()?.to_str()?.as_bytes()).ok()?;
+        Self::at(&parent, &leaf)
     }
 }
 
@@ -398,13 +400,13 @@ pub struct Removal {
 }
 
 impl Removal {
-    pub fn prepare(parent: BorrowedFd<'_>, leaf: &CStr) -> Option<Self> {
+    pub fn prepare(parent: &Dir, leaf: &CStr) -> Option<Self> {
         if !watching() && names().is_empty() {
             return None;
         }
         let serial = removing();
         let parent_key = InodeKey::of(parent).ok()?;
-        let stat = rustix::fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        let stat = parent.stat_child(leaf).ok()?;
         Some(Self {
             _serial: Some(serial),
             ..Self::of(parent_key, leaf, stat)
@@ -412,13 +414,13 @@ impl Removal {
     }
 
     fn of(parent: InodeKey, leaf: &CStr, stat: Stat) -> Self {
-        let directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+        let directory = stat.kind == FileKind::Directory;
         Self {
             parent,
             leaf: leaf.to_owned(),
             file: InodeKey::from_stat(stat),
             directory,
-            last_link: directory || stat.st_nlink <= 1,
+            last_link: directory || stat.links <= 1,
             _serial: None,
         }
     }
@@ -499,9 +501,9 @@ pub struct Rename {
 
 impl Rename {
     pub fn prepare(
-        from_parent: BorrowedFd<'_>,
+        from_parent: &Dir,
         from_leaf: &CStr,
-        to_parent: BorrowedFd<'_>,
+        to_parent: &Dir,
         to_leaf: &CStr,
         exchange: bool,
     ) -> Self {
@@ -513,12 +515,11 @@ impl Rename {
         else {
             return Self::default();
         };
-        let Ok(source) = rustix::fs::statat(from_parent, from_leaf, AtFlags::SYMLINK_NOFOLLOW)
-        else {
+        let Ok(source) = from_parent.stat_child(from_leaf) else {
             return Self::default();
         };
         let source = InodeKey::from_stat(source);
-        let target = rustix::fs::statat(to_parent, to_leaf, AtFlags::SYMLINK_NOFOLLOW).ok();
+        let target = to_parent.stat_child(to_leaf).ok();
         let target_key = target.map(InodeKey::from_stat);
         if target_key == Some(source) {
             return Self::default();
@@ -606,7 +607,7 @@ impl DerefMut for NotifiedFile {
     }
 }
 
-pub fn created(parent: BorrowedFd<'_>, leaf: &CStr, is_directory: bool) {
+pub fn created(parent: &Dir, leaf: &CStr, is_directory: bool) {
     if !watching() {
         return;
     }
@@ -622,7 +623,7 @@ pub fn created(parent: BorrowedFd<'_>, leaf: &CStr, is_directory: bool) {
 }
 
 pub fn unsynthesized(
-    parent: Option<BorrowedFd<'_>>,
+    parent: Option<&Dir>,
     target: Option<(InodeKey, u32)>,
     operation: &str,
 ) -> Option<io::Error> {
@@ -766,7 +767,7 @@ mod tests {
             let instance = Instance::new();
             let watched = self.root().open_child(c"watched").unwrap();
             let wd = instance
-                .add_watch(InodeKey::of(watched.as_fd()).unwrap(), mask)
+                .add_watch(InodeKey::of(watched.host()).unwrap(), mask)
                 .unwrap();
             (instance, wd)
         }
@@ -882,7 +883,7 @@ mod tests {
         let fixture = Fixture::new("mask");
         let (instance, wd) = fixture.watch(IN_CLOSE_WRITE);
         let watched = fixture.root().open_child(c"watched").unwrap();
-        let key = InodeKey::of(watched.as_fd()).unwrap();
+        let key = InodeKey::of(watched.host()).unwrap();
         drop(
             fixture
                 .root()
@@ -1421,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_replace_of_a_watched_file_and_unlink_leaf_of_one_are_missing_primitives() {
+    fn atomic_replace_of_a_watched_file_and_unlink_child_of_one_are_missing_primitives() {
         let fixture = Fixture::new("atomic_file");
         let root = fixture.root();
         root.atomic_replace(&components("watched/store"), b"1")
@@ -1438,11 +1439,11 @@ mod tests {
             "{error}"
         );
         let watched = root.open_child(c"watched").unwrap();
-        let error = watched.unlink_leaf(c"store").unwrap_err();
+        let error = watched.unlink_child(c"store", false).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("next missing primitive: inotify events for unlink_leaf"),
+                .contains("next missing primitive: inotify events for unlink_child"),
             "{error}"
         );
         assert!(instance.take_events().is_empty());
@@ -1493,8 +1494,9 @@ mod tests {
             .unwrap()
             .open_child(c"d")
             .unwrap();
-        let cwd = Hold::at(d.as_fd(), c"sub").unwrap();
-        let directory_fd = Hold::at(root.open_child(c"watched").unwrap().as_fd(), c"d").unwrap();
+        let cwd = Hold::at(d.host(), c"sub").unwrap();
+        let watched_root = root.open_child(c"watched").unwrap();
+        let directory_fd = Hold::at(watched_root.host(), c"d").unwrap();
         root.remove(&components("watched/d/sub")).unwrap();
         root.remove(&components("watched/d")).unwrap();
         drop(directory_fd);
@@ -1558,7 +1560,7 @@ mod tests {
         let instance = Instance::new();
         let wd = fixture.watch_file(&instance, "watched/a", FILE_MASK);
         let watched = fixture.root().open_child(c"watched").unwrap();
-        let first = Removal::prepare(watched.as_fd(), c"a").unwrap();
+        let first = Removal::prepare(watched.host(), c"a").unwrap();
         let root = fixture.root.clone();
         let second = std::thread::spawn(move || {
             Directory::open_ambient(&root)
@@ -1567,7 +1569,7 @@ mod tests {
                 .unwrap();
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
-        rustix::fs::unlinkat(watched.as_fd(), c"a", AtFlags::empty()).unwrap();
+        watched.host().unlink_child(c"a", false).unwrap();
         first.finish();
         second.join().unwrap();
         assert_eq!(
@@ -1585,16 +1587,13 @@ mod tests {
         let wd = fixture.watch_file(&instance, "watched/f", FILE_MASK);
         let root = fixture.root();
         let watched = root.open_child(c"watched").unwrap();
-        let opening = Opening::begin(watched.as_fd(), c"f").unwrap();
-        let fd = rustix::fs::openat(
-            watched.as_fd(),
-            c"f",
-            rustix::fs::OFlags::RDONLY,
-            rustix::fs::Mode::empty(),
-        )
-        .unwrap();
+        let opening = Opening::begin(watched.host(), c"f").unwrap();
+        let fd = watched
+            .host()
+            .open_child_file(c"f", crate::host_fs::OpenFlags::READ)
+            .unwrap();
         root.remove(&components("watched/f")).unwrap();
-        let hold = opening.opened(fd.as_fd(), false);
+        let hold = opening.opened(&fd, false);
         assert!(
             instance.take_events().is_empty(),
             "open(2) took its dentry reference before unlink(2), so the file lives while it is open"
@@ -1607,7 +1606,7 @@ mod tests {
 
         std::fs::write(fixture.root.join("watched/g"), b"").unwrap();
         let wd = fixture.watch_file(&instance, "watched/g", FILE_MASK);
-        let opening = Opening::begin(watched.as_fd(), c"g").unwrap();
+        let opening = Opening::begin(watched.host(), c"g").unwrap();
         root.remove(&components("watched/g")).unwrap();
         assert!(instance.take_events().is_empty());
         drop(opening);

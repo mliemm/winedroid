@@ -198,20 +198,9 @@ impl DexProgram {
             && method.name == "threadCpuTimeNanos"
             && method.proto.descriptor_is("()J")
         {
-            let mut time = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
-            let value = if status == 0 {
-                time.tv_sec
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(time.tv_nsec)
-            } else {
-                0
-            };
+            let value = crate::host_system::thread_cpu_nanos().unwrap_or(0);
 
-            return Some(DexExecutionResult::Value(DexValue::Long(value)));
+            return Some(DexExecutionResult::Value(DexValue::Long(value as i64)));
         }
 
         if method.class_descriptor == "Landroid/os/Trace;"
@@ -1747,7 +1736,7 @@ impl DexProgram {
             && method.proto.descriptor_is("()Z")
         {
             // cite: frameworks-base ActivityManager.java#isLowRamDevice, isLowRamDeviceStatic
-            let low_ram = crate::native::bionic::props::get("ro.config.low_ram")
+            let low_ram = crate::property_store::get("ro.config.low_ram")
                 .is_some_and(|value| matches!(value.as_str(), "1" | "y" | "yes" | "on" | "true"));
             return Some(DexExecutionResult::Int(i32::from(low_ram)));
         }
@@ -1787,7 +1776,7 @@ impl DexProgram {
             if !dex_value_is_object_like(receiver) {
                 return None;
             }
-            let value = crate::native::bionic::props::get(property)
+            let value = crate::property_store::get(property)
                 .and_then(|list| list.split(',').next().map(str::to_owned))
                 .unwrap_or_default();
             return Some(DexExecutionResult::Value(DexValue::String(
@@ -4592,7 +4581,7 @@ fn audio_stream_volume_limits(stream: i32) -> Option<(i32, i32)> {
     const DEFAULT_STREAM_VOLUME: [i32; 12] = [4, 7, 5, 5, 6, 5, 7, 7, 5, 5, 5, 5];
     let index = usize::try_from(stream).ok()?;
     let property = |name: &str| {
-        crate::native::bionic::props::get(name)
+        crate::property_store::get(name)
             .and_then(|value| value.trim().parse::<i32>().ok())
             .filter(|value| *value != -1)
     };

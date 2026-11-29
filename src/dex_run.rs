@@ -55,6 +55,8 @@ mod java_serialization;
 mod java_text;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod jni;
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+mod jni_absent;
 mod method_filters;
 mod missing_support;
 mod model;

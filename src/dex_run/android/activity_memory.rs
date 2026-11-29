@@ -1,5 +1,5 @@
 use super::*;
-use crate::native::bionic::host_stats;
+use crate::host_system;
 
 const MEMORY_INFO: &str = "Landroid/app/ActivityManager$MemoryInfo;";
 const KIB: i64 = 1024;
@@ -27,7 +27,7 @@ impl DexProgram {
             return None;
         }
 
-        let memory = host_stats::memory();
+        let memory = host_system::memory();
         let total = i64::try_from(memory.total)
             .ok()
             .filter(|total| *total > 0)?;

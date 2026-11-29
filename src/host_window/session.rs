@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs;
-use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
@@ -2271,24 +2270,13 @@ fn optional_u64_csv_field(value: Option<u64>) -> String {
 }
 
 fn capture_getrusage_usage() -> Option<AutomationUsageSnapshot> {
-    let mut usage = MaybeUninit::<libc::rusage>::zeroed();
-    let result = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    if result != 0 {
-        return None;
-    }
-    let usage = unsafe { usage.assume_init() };
+    let (user_us, system_us) = crate::host_system::process_cpu_micros()?;
     Some(AutomationUsageSnapshot {
-        user_us: timeval_to_micros(usage.ru_utime),
-        system_us: timeval_to_micros(usage.ru_stime),
+        user_us,
+        system_us,
         instructions: None,
         cycles: None,
     })
-}
-
-fn timeval_to_micros(value: libc::timeval) -> u64 {
-    let seconds = u64::try_from(value.tv_sec).unwrap_or(0);
-    let micros = u64::try_from(value.tv_usec).unwrap_or(0);
-    seconds.saturating_mul(1_000_000).saturating_add(micros)
 }
 
 #[cfg(not(target_os = "macos"))]

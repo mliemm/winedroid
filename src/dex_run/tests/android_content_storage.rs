@@ -3470,7 +3470,7 @@ fn shared_preferences_commit_into_a_watched_directory_is_a_missing_primitive() {
         crate::capability_fs::Directory::open_ambient(&data_dir.join("shared_prefs")).unwrap();
     instance
         .add_watch(
-            crate::fs_notify::InodeKey::of(shared_prefs.as_fd()).unwrap(),
+            crate::fs_notify::InodeKey::of(shared_prefs.host()).unwrap(),
             crate::fs_notify::IN_CLOSE_WRITE,
         )
         .unwrap();

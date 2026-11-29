@@ -6,7 +6,7 @@ use super::super::bridge::CallContext;
 use super::abi_types::ERANGE;
 use super::export::in_libc;
 use super::guest_mem::write_cstr_truncated;
-use super::strerror_table::{COUNT, TABLE};
+use crate::guest_errno::TABLE;
 
 const STRERROR_BUFFER: usize = 255;
 
@@ -25,11 +25,7 @@ pub fn guest_errno() -> i32 {
 }
 
 pub fn message(error: i32) -> Option<&'static str> {
-    // cite: bionic strerror.cpp#__sys_error_strings
-    usize::try_from(error)
-        .ok()
-        .filter(|index| *index < COUNT)
-        .and_then(|index| TABLE[index])
+    crate::guest_errno::message(error)
 }
 
 fn unknown(error: i32) -> String {

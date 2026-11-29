@@ -4,7 +4,7 @@
   <img src="https://winedroid.soham.sh/assets/logo-light.png" alt="WineDroid" width="240">
 </picture>
 
-An experimental Android compatibility layer for macOS, Linux, and the browser.
+An experimental Android compatibility layer for macOS, Windows, and the browser.
 Inspired by Wine: run Android APKs without booting an Android OS.
 
 **[Try the browser demo →](https://winedroid.soham.sh/demo/)**
@@ -36,10 +36,9 @@ See the individual reports for what works and what doesn't, and the
 
 ## Run locally
 
-Install a recent stable Rust toolchain and native C/C++ build tools. On macOS,
-use Xcode Command Line Tools. On Linux, also install `pkg-config` and the
-FreeType and Fontconfig development packages; running the desktop app requires
-an X11 or Wayland session.
+The desktop build targets macOS on Apple silicon and Windows on x86_64. Install
+a recent stable Rust toolchain and native C/C++ build tools: Xcode Command Line
+Tools on macOS, the MSVC build tools on Windows.
 
 ```sh
 git clone https://github.com/sohzm/winedroid.git

@@ -1,6 +1,6 @@
 use std::ffi::{CStr, CString};
+use std::io;
 use std::mem;
-use std::os::fd::{AsFd, IntoRawFd, RawFd};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
@@ -8,26 +8,23 @@ use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::ffi;
 use rusqlite::{Connection, OpenFlags};
-use rustix::fs::{FileType, Mode, OFlags};
 
 use crate::capability_fs::Directory;
+use crate::host_fs::{
+    FileHandle, FileIdentity, FileKind, LockKind, MappedRegion, OpenFlags as HostOpenFlags,
+    lock_is_busy,
+};
 
 static VFS_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static PROCESS_SQLITE_LOCK: Mutex<()> = Mutex::new(());
 
-const PENDING_BYTE: libc::off_t = 0x4000_0000;
-const RESERVED_BYTE: libc::off_t = PENDING_BYTE + 1;
-const SHARED_FIRST: libc::off_t = PENDING_BYTE + 2;
-const SHARED_SIZE: libc::off_t = 510;
-const SHM_LOCK_BASE: libc::off_t = 120;
-const SHM_DMS_BYTE: libc::off_t = SHM_LOCK_BASE + ffi::SQLITE_SHM_NLOCK as libc::off_t;
-const FILE_MODE: Mode = Mode::RUSR
-    .union(Mode::WUSR)
-    .union(Mode::RGRP)
-    .union(Mode::WGRP)
-    .union(Mode::ROTH)
-    .union(Mode::WOTH);
+const PENDING_BYTE: u64 = 0x4000_0000;
+const RESERVED_BYTE: u64 = PENDING_BYTE + 1;
+const SHARED_FIRST: u64 = PENDING_BYTE + 2;
+const SHARED_SIZE: u64 = 510;
+const SHM_LOCK_BASE: u64 = 120;
+const SHM_DMS_BYTE: u64 = SHM_LOCK_BASE + ffi::SQLITE_SHM_NLOCK as u64;
 
 pub struct CapabilityConnection {
     connection: Option<Connection>,
@@ -51,24 +48,18 @@ struct VfsState {
 struct CapabilityFile {
     base: ffi::sqlite3_file,
     state: *const VfsState,
-    fd: RawFd,
+    handle: FileHandle,
     writable: bool,
     name: CString,
-    device: u64,
-    inode: u64,
+    identity: FileIdentity,
     sync_parent: bool,
     lock_level: c_int,
     chunk_size: i64,
-    shm_fd: RawFd,
+    shm: Option<FileHandle>,
     shm_name: Option<CString>,
-    shm_maps: Vec<Option<ShmMap>>,
+    shm_maps: Vec<Option<MappedRegion>>,
     _hold: Option<crate::fs_notify::Hold>,
     shm_hold: Option<crate::fs_notify::Hold>,
-}
-
-struct ShmMap {
-    pointer: *mut c_void,
-    length: usize,
 }
 
 enum ShmOpenError {
@@ -218,27 +209,25 @@ unsafe extern "C" fn vfs_open(
     let Some(leaf) = requested_leaf(state, name, temporary) else {
         return ffi::SQLITE_CANTOPEN;
     };
-    let mut open_flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut open_flags = HostOpenFlags::NOFOLLOW;
     if flags & ffi::SQLITE_OPEN_READWRITE != 0 {
-        open_flags |= OFlags::RDWR;
+        open_flags = open_flags
+            .union(HostOpenFlags::READ)
+            .union(HostOpenFlags::WRITE);
     } else {
-        open_flags |= OFlags::RDONLY;
+        open_flags = open_flags.union(HostOpenFlags::READ);
     }
     if flags & ffi::SQLITE_OPEN_CREATE != 0 || temporary {
-        open_flags |= OFlags::CREATE;
+        open_flags = open_flags.union(HostOpenFlags::CREATE);
     }
     if flags & ffi::SQLITE_OPEN_EXCLUSIVE != 0 || temporary {
-        open_flags |= OFlags::EXCL;
+        open_flags = open_flags.union(HostOpenFlags::EXCLUSIVE);
     }
-    let target = crate::fs_notify::InodeKey::at(state.directory.as_fd(), &leaf)
+    let directory = state.directory.host();
+    let target = crate::fs_notify::InodeKey::at(directory, &leaf)
         .map(|key| (key, crate::fs_notify::ANY_WATCH));
-    if open_flags.intersects(OFlags::RDWR | OFlags::CREATE)
-        && crate::fs_notify::unsynthesized(
-            Some(state.directory.as_fd()),
-            target,
-            "SQLite VFS xOpen",
-        )
-        .is_some()
+    if (open_flags.contains(HostOpenFlags::WRITE) || open_flags.contains(HostOpenFlags::CREATE))
+        && crate::fs_notify::unsynthesized(Some(directory), target, "SQLite VFS xOpen").is_some()
     {
         return ffi::SQLITE_CANTOPEN;
     }
@@ -246,26 +235,23 @@ unsafe extern "C" fn vfs_open(
         && flags & ffi::SQLITE_OPEN_CREATE != 0
         && flags & ffi::SQLITE_OPEN_EXCLUSIVE == 0
         && !temporary;
-    let opening = crate::fs_notify::Opening::begin(state.directory.as_fd(), &leaf);
+    let opening = crate::fs_notify::Opening::begin(directory, &leaf);
     let opened = if track_creation {
-        state
-            .directory
-            .open_leaf_reporting_creation(&leaf, open_flags, FILE_MODE)
+        directory.open_child_file_reporting_creation(&leaf, open_flags)
     } else {
-        state
-            .directory
-            .open_leaf(&leaf, open_flags, FILE_MODE)
-            .map(|fd| (fd, false))
+        directory
+            .open_child_file(&leaf, open_flags)
+            .map(|handle| (handle, false))
     };
-    let (fd, actual_flags, created) = match opened {
-        Ok((fd, created)) => (fd, flags, created),
+    let (handle, actual_flags, created) = match opened {
+        Ok((handle, created)) => (handle, flags, created),
         Err(_)
             if flags & ffi::SQLITE_OPEN_READWRITE != 0 && flags & ffi::SQLITE_OPEN_CREATE == 0 =>
         {
-            let fallback = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-            match state.directory.open_leaf(&leaf, fallback, Mode::empty()) {
-                Ok(fd) => (
-                    fd,
+            let fallback = HostOpenFlags::READ.union(HostOpenFlags::NOFOLLOW);
+            match directory.open_child_file(&leaf, fallback) {
+                Ok(handle) => (
+                    handle,
                     (flags & !ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY,
                     false,
                 ),
@@ -274,18 +260,14 @@ unsafe extern "C" fn vfs_open(
         }
         Err(_) => return ffi::SQLITE_CANTOPEN,
     };
-    let hold = crate::fs_notify::Hold::open(opening, fd.as_fd(), false);
-    let fd = fd.into_raw_fd();
+    let hold = crate::fs_notify::Hold::open(opening, &handle, false);
     let delete_on_close = flags & ffi::SQLITE_OPEN_DELETEONCLOSE != 0 || temporary;
-    if delete_on_close && state.directory.unlink_leaf(&leaf).is_err() {
-        libc::close(fd);
+    if delete_on_close && state.directory.unlink_child(&leaf, false).is_err() {
         return ffi::SQLITE_CANTOPEN;
     }
-    let mut stat = mem::zeroed::<libc::stat>();
-    if libc::fstat(fd, &mut stat) != 0 {
-        libc::close(fd);
+    let Ok(identity) = handle.identity() else {
         return ffi::SQLITE_CANTOPEN;
-    }
+    };
     if !output_flags.is_null() {
         *output_flags = actual_flags;
     }
@@ -296,15 +278,14 @@ unsafe extern "C" fn vfs_open(
                 pMethods: &IO_METHODS,
             },
             state: state as *const VfsState,
-            fd,
+            handle,
             writable: actual_flags & ffi::SQLITE_OPEN_READWRITE != 0,
             name: leaf,
-            device: stat.st_dev as u64,
-            inode: stat.st_ino as u64,
+            identity,
             sync_parent: created && flags & ffi::SQLITE_OPEN_MAIN_JOURNAL != 0,
             lock_level: ffi::SQLITE_LOCK_NONE,
             chunk_size: 0,
-            shm_fd: -1,
+            shm: None,
             shm_name: None,
             shm_maps: Vec::new(),
             _hold: hold,
@@ -325,9 +306,9 @@ unsafe extern "C" fn vfs_delete(
     let Some(leaf) = requested_leaf(state, name, false) else {
         return ffi::SQLITE_IOERR_DELETE;
     };
-    match state.directory.unlink_leaf(&leaf) {
+    match state.directory.unlink_child(&leaf, false) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return ffi::SQLITE_IOERR_DELETE_NOENT;
         }
         Err(_) => return ffi::SQLITE_IOERR_DELETE,
@@ -354,32 +335,34 @@ unsafe extern "C" fn vfs_access(
     let Some(leaf) = requested_leaf(state, name, false) else {
         return ffi::SQLITE_IOERR_ACCESS;
     };
-    let exists = match state.directory.stat_leaf(&leaf) {
-        Ok(stat) => FileType::from_raw_mode(stat.st_mode) != FileType::Symlink,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+    let directory = state.directory.host();
+    let exists = match directory.stat_child(&leaf) {
+        Ok(stat) => stat.kind != FileKind::Symlink,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(_) => return ffi::SQLITE_IOERR_ACCESS,
     };
     let allowed = match flags {
         ffi::SQLITE_ACCESS_EXISTS => exists,
         ffi::SQLITE_ACCESS_READ => {
             exists
-                && state
-                    .directory
-                    .open_leaf(
+                && directory
+                    .open_child_file(
                         &leaf,
-                        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
+                        HostOpenFlags::READ
+                            .union(HostOpenFlags::NOFOLLOW)
+                            .union(HostOpenFlags::NONBLOCK),
                     )
                     .is_ok()
         }
         ffi::SQLITE_ACCESS_READWRITE => {
             exists
-                && state
-                    .directory
-                    .open_leaf(
+                && directory
+                    .open_child_file(
                         &leaf,
-                        OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
+                        HostOpenFlags::READ
+                            .union(HostOpenFlags::WRITE)
+                            .union(HostOpenFlags::NOFOLLOW)
+                            .union(HostOpenFlags::NONBLOCK),
                     )
                     .is_ok()
         }
@@ -416,25 +399,19 @@ unsafe extern "C" fn vfs_full_pathname(
 
 unsafe extern "C" fn file_close(file: *mut ffi::sqlite3_file) -> c_int {
     let file = ptr::read(file.cast::<CapabilityFile>());
-    for map in file.shm_maps.into_iter().flatten() {
-        libc::munmap(map.pointer, map.length);
-    }
-    if file.shm_fd >= 0 {
-        libc::close(file.shm_fd);
-    }
-    let closed = libc::close(file.fd) == 0;
-    let target = crate::fs_notify::InodeKey::from_raw(file.device, file.inode);
+    let target = crate::fs_notify::InodeKey::from_raw(file.identity.volume, file.identity.index);
     let unreported = file.writable
         && crate::fs_notify::unsynthesized(
-            Some((*file.state).directory.as_fd()),
+            file.state.as_ref().map(|state| state.directory.host()),
             Some((target, crate::fs_notify::IN_CLOSE_WRITE)),
             "SQLite VFS xClose",
         )
         .is_some();
-    if closed && !unreported {
-        ffi::SQLITE_OK
-    } else {
+    drop(file);
+    if unreported {
         ffi::SQLITE_IOERR_CLOSE
+    } else {
+        ffi::SQLITE_OK
     }
 }
 
@@ -451,24 +428,18 @@ unsafe extern "C" fn file_read(
     let output = std::slice::from_raw_parts_mut(output.cast::<u8>(), amount as usize);
     let mut read = 0;
     while read < output.len() {
-        let result = libc::pread(
-            file.fd,
-            output[read..].as_mut_ptr().cast(),
-            output.len() - read,
-            offset + read as i64,
-        );
-        if result > 0 {
-            read += result as usize;
-            continue;
+        match file
+            .handle
+            .read_at(&mut output[read..], offset as u64 + read as u64)
+        {
+            Ok(0) => {
+                output[read..].fill(0);
+                return ffi::SQLITE_IOERR_SHORT_READ;
+            }
+            Ok(count) => read += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return ffi::SQLITE_IOERR_READ,
         }
-        if result < 0 && last_errno() == libc::EINTR {
-            continue;
-        }
-        if result < 0 {
-            return ffi::SQLITE_IOERR_READ;
-        }
-        output[read..].fill(0);
-        return ffi::SQLITE_IOERR_SHORT_READ;
     }
     ffi::SQLITE_OK
 }
@@ -486,20 +457,15 @@ unsafe extern "C" fn file_write(
     let input = std::slice::from_raw_parts(input.cast::<u8>(), amount as usize);
     let mut written = 0;
     while written < input.len() {
-        let result = libc::pwrite(
-            file.fd,
-            input[written..].as_ptr().cast(),
-            input.len() - written,
-            offset + written as i64,
-        );
-        if result > 0 {
-            written += result as usize;
-            continue;
+        match file
+            .handle
+            .write_at(&input[written..], offset as u64 + written as u64)
+        {
+            Ok(0) => return ffi::SQLITE_IOERR_WRITE,
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return ffi::SQLITE_IOERR_WRITE,
         }
-        if result < 0 && last_errno() == libc::EINTR {
-            continue;
-        }
-        return ffi::SQLITE_IOERR_WRITE;
     }
     ffi::SQLITE_OK
 }
@@ -509,7 +475,7 @@ unsafe extern "C" fn file_truncate(
     size: ffi::sqlite3_int64,
 ) -> c_int {
     let file = capability_file(file);
-    if size < 0 || libc::ftruncate(file.fd, size) != 0 {
+    if size < 0 || file.handle.truncate(size as u64).is_err() {
         return ffi::SQLITE_IOERR_TRUNCATE;
     }
     ffi::SQLITE_OK
@@ -517,7 +483,7 @@ unsafe extern "C" fn file_truncate(
 
 unsafe extern "C" fn file_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     let file = capability_file(file);
-    if sync_file_descriptor(file.fd, flags).is_err() {
+    if sync_file(&file.handle, flags).is_err() {
         return ffi::SQLITE_IOERR_FSYNC;
     }
     if file.sync_parent {
@@ -540,12 +506,13 @@ unsafe extern "C" fn file_size(
         return ffi::SQLITE_IOERR_FSTAT;
     }
     let file = capability_file(file);
-    let mut stat = mem::zeroed::<libc::stat>();
-    if libc::fstat(file.fd, &mut stat) != 0 {
-        return ffi::SQLITE_IOERR_FSTAT;
+    match file.handle.stat() {
+        Ok(stat) => {
+            *output = stat.len as ffi::sqlite3_int64;
+            ffi::SQLITE_OK
+        }
+        Err(_) => ffi::SQLITE_IOERR_FSTAT,
     }
-    *output = stat.st_size;
-    ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn file_lock(file: *mut ffi::sqlite3_file, requested: c_int) -> c_int {
@@ -554,32 +521,34 @@ unsafe extern "C" fn file_lock(file: *mut ffi::sqlite3_file, requested: c_int) -
         return ffi::SQLITE_OK;
     }
     if file.lock_level < ffi::SQLITE_LOCK_SHARED && requested >= ffi::SQLITE_LOCK_SHARED {
-        if set_lock(file.fd, libc::F_RDLCK as i16, PENDING_BYTE, 1).is_err() {
-            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, last_errno());
+        if let Err(error) = file.handle.lock(LockKind::Shared, PENDING_BYTE, 1) {
+            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, &error);
         }
-        let shared = set_lock(file.fd, libc::F_RDLCK as i16, SHARED_FIRST, SHARED_SIZE);
-        let shared_errno = last_errno();
-        let _ = set_lock(file.fd, libc::F_UNLCK as i16, PENDING_BYTE, 1);
-        if shared.is_err() {
-            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, shared_errno);
+        let shared = file.handle.lock(LockKind::Shared, SHARED_FIRST, SHARED_SIZE);
+        let _ = file.handle.lock(LockKind::Unlock, PENDING_BYTE, 1);
+        if let Err(error) = shared {
+            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, &error);
         }
         file.lock_level = ffi::SQLITE_LOCK_SHARED;
     }
     if file.lock_level < ffi::SQLITE_LOCK_RESERVED && requested >= ffi::SQLITE_LOCK_RESERVED {
-        if set_lock(file.fd, libc::F_WRLCK as i16, RESERVED_BYTE, 1).is_err() {
-            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, last_errno());
+        if let Err(error) = file.handle.lock(LockKind::Exclusive, RESERVED_BYTE, 1) {
+            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, &error);
         }
         file.lock_level = ffi::SQLITE_LOCK_RESERVED;
     }
     if file.lock_level < ffi::SQLITE_LOCK_PENDING && requested >= ffi::SQLITE_LOCK_PENDING {
-        if set_lock(file.fd, libc::F_WRLCK as i16, PENDING_BYTE, 1).is_err() {
-            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, last_errno());
+        if let Err(error) = file.handle.lock(LockKind::Exclusive, PENDING_BYTE, 1) {
+            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, &error);
         }
         file.lock_level = ffi::SQLITE_LOCK_PENDING;
     }
     if requested >= ffi::SQLITE_LOCK_EXCLUSIVE {
-        if set_lock(file.fd, libc::F_WRLCK as i16, SHARED_FIRST, SHARED_SIZE).is_err() {
-            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, last_errno());
+        if let Err(error) = file
+            .handle
+            .relock(LockKind::Exclusive, SHARED_FIRST, SHARED_SIZE)
+        {
+            return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, &error);
         }
         file.lock_level = ffi::SQLITE_LOCK_EXCLUSIVE;
     }
@@ -589,10 +558,15 @@ unsafe extern "C" fn file_lock(file: *mut ffi::sqlite3_file, requested: c_int) -
 unsafe extern "C" fn file_unlock(file: *mut ffi::sqlite3_file, target: c_int) -> c_int {
     let file = capability_file(file);
     let result = if target == ffi::SQLITE_LOCK_NONE {
-        set_lock(file.fd, libc::F_UNLCK as i16, PENDING_BYTE, SHARED_SIZE + 2)
+        release_locks(file, file.lock_level)
     } else if target == ffi::SQLITE_LOCK_SHARED {
-        set_lock(file.fd, libc::F_RDLCK as i16, SHARED_FIRST, SHARED_SIZE)
-            .and_then(|_| set_lock(file.fd, libc::F_UNLCK as i16, PENDING_BYTE, 2))
+        let downgrade = if file.lock_level >= ffi::SQLITE_LOCK_EXCLUSIVE {
+            file.handle
+                .relock(LockKind::Shared, SHARED_FIRST, SHARED_SIZE)
+        } else {
+            Ok(())
+        };
+        downgrade.and_then(|()| release_write_locks(file, file.lock_level))
     } else {
         Ok(())
     };
@@ -601,6 +575,23 @@ unsafe extern "C" fn file_unlock(file: *mut ffi::sqlite3_file, target: c_int) ->
     }
     file.lock_level = target;
     ffi::SQLITE_OK
+}
+
+fn release_locks(file: &CapabilityFile, level: c_int) -> io::Result<()> {
+    if level >= ffi::SQLITE_LOCK_SHARED {
+        file.handle.lock(LockKind::Unlock, SHARED_FIRST, SHARED_SIZE)?;
+    }
+    release_write_locks(file, level)
+}
+
+fn release_write_locks(file: &CapabilityFile, level: c_int) -> io::Result<()> {
+    if level >= ffi::SQLITE_LOCK_RESERVED {
+        file.handle.lock(LockKind::Unlock, RESERVED_BYTE, 1)?;
+    }
+    if level >= ffi::SQLITE_LOCK_PENDING {
+        file.handle.lock(LockKind::Unlock, PENDING_BYTE, 1)?;
+    }
+    Ok(())
 }
 
 unsafe extern "C" fn file_check_reserved_lock(
@@ -615,12 +606,12 @@ unsafe extern "C" fn file_check_reserved_lock(
         *output = 1;
         return ffi::SQLITE_OK;
     }
-    match lock_is_held(file.fd, RESERVED_BYTE, 1) {
-        Ok(held) => {
-            *output = c_int::from(held);
+    match file.handle.query_lock(RESERVED_BYTE, 1) {
+        Ok(kind) => {
+            *output = c_int::from(kind != LockKind::Unlock);
             ffi::SQLITE_OK
         }
-        Err(()) => ffi::SQLITE_IOERR_CHECKRESERVEDLOCK,
+        Err(_) => ffi::SQLITE_IOERR_CHECKRESERVEDLOCK,
     }
 }
 
@@ -644,22 +635,24 @@ unsafe extern "C" fn file_control(
             if file.chunk_size > 0 {
                 size = ((size + file.chunk_size - 1) / file.chunk_size) * file.chunk_size;
             }
-            let mut stat = mem::zeroed::<libc::stat>();
-            if libc::fstat(file.fd, &mut stat) != 0 {
+            let Ok(stat) = file.handle.stat() else {
                 return ffi::SQLITE_IOERR_FSTAT;
-            }
-            if stat.st_size < size && libc::ftruncate(file.fd, size) != 0 {
+            };
+            if (stat.len as ffi::sqlite3_int64) < size && file.handle.truncate(size as u64).is_err()
+            {
                 return ffi::SQLITE_IOERR_TRUNCATE;
             }
             ffi::SQLITE_OK
         }
         ffi::SQLITE_FCNTL_HAS_MOVED if !argument.is_null() => {
             let moved = file.state.as_ref().map_or(true, |state| {
-                state.directory.stat_leaf(&file.name).map_or(true, |stat| {
-                    FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
-                        || stat.st_dev as u64 != file.device
-                        || stat.st_ino as u64 != file.inode
-                })
+                state
+                    .directory
+                    .host()
+                    .stat_child(&file.name)
+                    .map_or(true, |stat| {
+                        stat.kind == FileKind::Symlink || stat.identity != file.identity
+                    })
             });
             *argument.cast::<c_int>() = c_int::from(moved);
             ffi::SQLITE_OK
@@ -707,49 +700,42 @@ unsafe extern "C" fn file_shm_map(
     };
     let Some(required) = map_offset
         .checked_add(map_length)
-        .and_then(|required| i64::try_from(required).ok())
+        .and_then(|required| u64::try_from(required).ok())
     else {
         return ffi::SQLITE_IOERR_SHMSIZE;
     };
-    let mut stat = mem::zeroed::<libc::stat>();
-    if libc::fstat(file.shm_fd, &mut stat) != 0 {
-        return ffi::SQLITE_IOERR_SHMSIZE;
-    }
-    if stat.st_size < required {
-        if extend == 0 {
-            return ffi::SQLITE_OK;
-        }
-        if libc::ftruncate(file.shm_fd, required) != 0 {
+    {
+        let Some(shm) = file.shm.as_ref() else {
             return ffi::SQLITE_IOERR_SHMSIZE;
+        };
+        let Ok(stat) = shm.stat() else {
+            return ffi::SQLITE_IOERR_SHMSIZE;
+        };
+        if stat.len < required {
+            if extend == 0 {
+                return ffi::SQLITE_OK;
+            }
+            if shm.truncate(required).is_err() {
+                return ffi::SQLITE_IOERR_SHMSIZE;
+            }
         }
     }
     if file.shm_maps.len() <= map_index {
         file.shm_maps.resize_with(map_index + 1, || None);
     }
     if file.shm_maps[map_index].is_none() {
-        let pointer = libc::mmap(
-            ptr::null_mut(),
-            map_length,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            file.shm_fd,
-            map_offset as libc::off_t,
-        );
-        if pointer == libc::MAP_FAILED {
+        let Some(shm) = file.shm.as_ref() else {
+            return ffi::SQLITE_IOERR_SHMSIZE;
+        };
+        let Ok(region) = shm.map_shared(map_offset as u64, map_length) else {
             return ffi::SQLITE_IOERR_SHMMAP;
-        }
-        file.shm_maps[map_index] = Some(ShmMap {
-            pointer,
-            length: map_length,
-        });
+        };
+        file.shm_maps[map_index] = Some(region);
     }
     *output = file.shm_maps[map_index]
         .as_ref()
         .map_or(ptr::null_mut(), |map| {
-            map.pointer
-                .cast::<u8>()
-                .add(region_index * page_size)
-                .cast()
+            map.pointer().add(region_index * page_size).cast()
         });
     ffi::SQLITE_OK
 }
@@ -761,25 +747,23 @@ unsafe extern "C" fn file_shm_lock(
     flags: c_int,
 ) -> c_int {
     let file = capability_file(file);
-    if file.shm_fd < 0 || offset < 0 || count <= 0 || offset + count > ffi::SQLITE_SHM_NLOCK {
+    if file.shm.is_none() || offset < 0 || count <= 0 || offset + count > ffi::SQLITE_SHM_NLOCK {
         return ffi::SQLITE_IOERR_SHMLOCK;
     }
-    let lock_type = if flags & ffi::SQLITE_SHM_UNLOCK != 0 {
-        libc::F_UNLCK
+    let kind = if flags & ffi::SQLITE_SHM_UNLOCK != 0 {
+        LockKind::Unlock
     } else if flags & ffi::SQLITE_SHM_EXCLUSIVE != 0 {
-        libc::F_WRLCK
+        LockKind::Exclusive
     } else {
-        libc::F_RDLCK
-    } as i16;
-    match set_lock(
-        file.shm_fd,
-        lock_type,
-        SHM_LOCK_BASE + libc::off_t::from(offset),
-        libc::off_t::from(count),
-    ) {
+        LockKind::Shared
+    };
+    let Some(shm) = file.shm.as_ref() else {
+        return ffi::SQLITE_IOERR_SHMLOCK;
+    };
+    match shm.lock(kind, SHM_LOCK_BASE + offset as u64, count as u64) {
         Ok(()) => ffi::SQLITE_OK,
-        Err(()) if last_errno() == libc::EACCES || last_errno() == libc::EAGAIN => ffi::SQLITE_BUSY,
-        Err(()) => ffi::SQLITE_IOERR_SHMLOCK,
+        Err(error) if lock_is_busy(&error) => ffi::SQLITE_BUSY,
+        Err(_) => ffi::SQLITE_IOERR_SHMLOCK,
     }
 }
 
@@ -789,38 +773,29 @@ unsafe extern "C" fn file_shm_barrier(_file: *mut ffi::sqlite3_file) {
 
 unsafe extern "C" fn file_shm_unmap(file: *mut ffi::sqlite3_file, delete: c_int) -> c_int {
     let file = capability_file(file);
-    for map in file.shm_maps.drain(..).flatten() {
-        libc::munmap(map.pointer, map.length);
-    }
+    file.shm_maps.clear();
     let mut result = ffi::SQLITE_OK;
-    if file.shm_fd >= 0 {
+    if let Some(shm) = file.shm.as_ref() {
         if delete != 0 {
-            if set_lock(file.shm_fd, libc::F_UNLCK as i16, SHM_DMS_BYTE, 1).is_err() {
-                result = ffi::SQLITE_IOERR_SHMOPEN;
-            } else {
-                match set_lock(file.shm_fd, libc::F_WRLCK as i16, SHM_DMS_BYTE, 1) {
-                    Ok(()) => {
-                        if let (Some(state), Some(name)) =
-                            (file.state.as_ref(), file.shm_name.as_ref())
-                        {
-                            if let Err(error) = state.directory.unlink_leaf(name) {
-                                if error.kind() != std::io::ErrorKind::NotFound {
-                                    result = ffi::SQLITE_IOERR_SHMOPEN;
-                                }
+            match shm.lock(LockKind::Exclusive, SHM_DMS_BYTE, 1) {
+                Ok(()) => {
+                    if let (Some(state), Some(name)) =
+                        (file.state.as_ref(), file.shm_name.as_ref())
+                    {
+                        if let Err(error) = state.directory.unlink_child(name, false) {
+                            if error.kind() != io::ErrorKind::NotFound {
+                                result = ffi::SQLITE_IOERR_SHMOPEN;
                             }
                         }
                     }
-                    Err(()) if matches!(last_errno(), libc::EACCES | libc::EAGAIN) => {}
-                    Err(()) => result = ffi::SQLITE_IOERR_SHMOPEN,
                 }
+                Err(error) if lock_is_busy(&error) => {}
+                Err(_) => result = ffi::SQLITE_IOERR_SHMOPEN,
             }
         }
-        if libc::close(file.shm_fd) != 0 && result == ffi::SQLITE_OK {
-            result = ffi::SQLITE_IOERR_CLOSE;
-        }
-        file.shm_fd = -1;
-        file.shm_hold = None;
     }
+    file.shm = None;
+    file.shm_hold = None;
     file.shm_name = None;
     result
 }
@@ -846,11 +821,7 @@ unsafe extern "C" fn file_unfetch(
 }
 
 fn shm_regions_per_map(region_size: usize) -> usize {
-    let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if host_page_size <= 0 {
-        return 1;
-    }
-    shm_regions_per_map_for_page_size(region_size, host_page_size as usize)
+    shm_regions_per_map_for_page_size(region_size, crate::host_fs::map_granularity())
 }
 
 fn shm_regions_per_map_for_page_size(region_size: usize, host_page_size: usize) -> usize {
@@ -865,7 +836,7 @@ fn shm_regions_per_map_for_page_size(region_size: usize, host_page_size: usize) 
 }
 
 fn ensure_shm_open(file: &mut CapabilityFile) -> Result<(), ShmOpenError> {
-    if file.shm_fd >= 0 {
+    if file.shm.is_some() {
         return Ok(());
     }
     let Some(state) = (unsafe { file.state.as_ref() }) else {
@@ -873,95 +844,72 @@ fn ensure_shm_open(file: &mut CapabilityFile) -> Result<(), ShmOpenError> {
     };
     let name = CString::new(format!("{}-shm", file.name.to_string_lossy()))
         .map_err(|_| ShmOpenError::Io)?;
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let opening = crate::fs_notify::Opening::begin(state.directory.as_fd(), &name);
-    let fd = state
-        .directory
-        .open_leaf(&name, flags, FILE_MODE)
+    let flags = HostOpenFlags::READ
+        .union(HostOpenFlags::WRITE)
+        .union(HostOpenFlags::CREATE)
+        .union(HostOpenFlags::NOFOLLOW);
+    let directory = state.directory.host();
+    let opening = crate::fs_notify::Opening::begin(directory, &name);
+    let handle = directory
+        .open_child_file(&name, flags)
         .map_err(|_| ShmOpenError::Io)?;
-    file.shm_hold = crate::fs_notify::Hold::open(opening, fd.as_fd(), false);
-    file.shm_fd = fd.into_raw_fd();
-    if let Err(error) = initialize_shm_lock(file.shm_fd) {
-        unsafe { libc::close(file.shm_fd) };
-        file.shm_fd = -1;
-        file.shm_hold = None;
-        return Err(error);
-    }
+    let hold = crate::fs_notify::Hold::open(opening, &handle, false);
+    initialize_shm_lock(&handle)?;
+    file.shm = Some(handle);
+    file.shm_hold = hold;
     file.shm_name = Some(name);
     Ok(())
 }
 
-fn initialize_shm_lock(fd: RawFd) -> Result<(), ShmOpenError> {
-    match conflicting_lock_type(fd, SHM_DMS_BYTE, 1).map_err(|_| ShmOpenError::Io)? {
-        lock_type if lock_type == libc::F_UNLCK as i16 => {
-            set_lock(fd, libc::F_WRLCK as i16, SHM_DMS_BYTE, 1)
-                .map_err(|_| current_shm_lock_error())?;
-            if unsafe { libc::ftruncate(fd, 3) } != 0 {
+fn initialize_shm_lock(handle: &FileHandle) -> Result<(), ShmOpenError> {
+    match handle
+        .query_lock(SHM_DMS_BYTE, 1)
+        .map_err(|_| ShmOpenError::Io)?
+    {
+        LockKind::Unlock => {
+            handle
+                .lock(LockKind::Exclusive, SHM_DMS_BYTE, 1)
+                .map_err(|error| current_shm_lock_error(&error))?;
+            if handle.truncate(3).is_err() {
                 return Err(ShmOpenError::Io);
             }
-            set_lock(fd, libc::F_RDLCK as i16, SHM_DMS_BYTE, 1)
-                .map_err(|_| current_shm_lock_error())
+            handle
+                .relock(LockKind::Shared, SHM_DMS_BYTE, 1)
+                .map_err(|error| current_shm_lock_error(&error))
         }
-        lock_type if lock_type == libc::F_RDLCK as i16 => {
-            set_lock(fd, libc::F_RDLCK as i16, SHM_DMS_BYTE, 1)
-                .map_err(|_| current_shm_lock_error())
-        }
-        lock_type if lock_type == libc::F_WRLCK as i16 => Err(ShmOpenError::Busy),
-        _ => Err(ShmOpenError::Io),
+        LockKind::Shared => handle
+            .lock(LockKind::Shared, SHM_DMS_BYTE, 1)
+            .map_err(|error| current_shm_lock_error(&error)),
+        LockKind::Exclusive => Err(ShmOpenError::Busy),
     }
 }
 
-fn current_shm_lock_error() -> ShmOpenError {
-    if matches!(last_errno(), libc::EACCES | libc::EAGAIN) {
+fn current_shm_lock_error(error: &io::Error) -> ShmOpenError {
+    if lock_is_busy(error) {
         ShmOpenError::Busy
     } else {
         ShmOpenError::Io
     }
 }
 
-fn set_lock(fd: RawFd, lock_type: i16, start: libc::off_t, length: libc::off_t) -> Result<(), ()> {
-    let mut lock = libc::flock {
-        l_start: start,
-        l_len: length,
-        l_pid: 0,
-        l_type: lock_type,
-        l_whence: libc::SEEK_SET as i16,
-    };
-    loop {
-        let result = unsafe { libc::fcntl(fd, libc::F_OFD_SETLK, &mut lock) };
-        if result == 0 {
-            return Ok(());
-        }
-        if last_errno() != libc::EINTR {
-            return Err(());
-        }
-    }
-}
-
-fn lock_is_held(fd: RawFd, start: libc::off_t, length: libc::off_t) -> Result<bool, ()> {
-    Ok(conflicting_lock_type(fd, start, length)? != libc::F_UNLCK as i16)
-}
-
-fn conflicting_lock_type(fd: RawFd, start: libc::off_t, length: libc::off_t) -> Result<i16, ()> {
-    let mut lock = libc::flock {
-        l_start: start,
-        l_len: length,
-        l_pid: 0,
-        l_type: libc::F_WRLCK as i16,
-        l_whence: libc::SEEK_SET as i16,
-    };
-    if unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &mut lock) } != 0 {
-        return Err(());
-    }
-    Ok(lock.l_type)
-}
-
-fn sqlite_lock_failure(io_error: c_int, error: c_int) -> c_int {
-    if matches!(error, libc::EACCES | libc::EAGAIN) {
+fn sqlite_lock_failure(io_error: c_int, error: &io::Error) -> c_int {
+    if lock_is_busy(error) {
         ffi::SQLITE_BUSY
     } else {
         io_error
     }
+}
+
+fn sync_file(handle: &FileHandle, flags: c_int) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if flags & ffi::SQLITE_SYNC_FULL != 0
+        && unsafe { libc::fcntl(handle.raw_fd(), libc::F_FULLFSYNC) } == 0
+    {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = flags;
+    handle.sync()
 }
 
 unsafe fn capability_file<'a>(file: *mut ffi::sqlite3_file) -> &'a mut CapabilityFile {
@@ -1006,24 +954,6 @@ unsafe fn requested_leaf(
         return None;
     }
     CString::new(leaf).ok()
-}
-
-fn last_errno() -> c_int {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-fn sync_file_descriptor(fd: RawFd, flags: c_int) -> Result<(), ()> {
-    #[cfg(target_os = "macos")]
-    if flags & ffi::SQLITE_SYNC_FULL != 0 {
-        if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
-            return Ok(());
-        }
-    }
-    if unsafe { libc::fsync(fd) } == 0 {
-        Ok(())
-    } else {
-        Err(())
-    }
 }
 
 unsafe extern "C" fn vfs_dl_open(vfs: *mut ffi::sqlite3_vfs, name: *const c_char) -> *mut c_void {
@@ -1162,8 +1092,9 @@ unsafe extern "C" fn vfs_next_system_call(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::process::Command;
@@ -1179,7 +1110,7 @@ mod tests {
         let instance = crate::fs_notify::Instance::new();
         instance
             .add_watch(
-                crate::fs_notify::InodeKey::of(directory.as_fd()).unwrap(),
+                crate::fs_notify::InodeKey::of(directory.host()).unwrap(),
                 crate::fs_notify::IN_CREATE,
             )
             .unwrap();
@@ -1196,7 +1127,7 @@ mod tests {
     fn capability_vfs_close_of_a_file_opened_before_the_watch_is_a_missing_primitive() {
         let fixture = Fixture::new("watched_close");
         let directory = Directory::open_ambient(&fixture.database_directory).unwrap();
-        let key = crate::fs_notify::InodeKey::of(directory.as_fd()).unwrap();
+        let key = crate::fs_notify::InodeKey::of(directory.host()).unwrap();
         let connection =
             CapabilityConnection::open(directory, CString::new("main.db").unwrap()).unwrap();
         connection
@@ -1226,7 +1157,7 @@ mod tests {
         let instance = crate::fs_notify::Instance::new();
         instance
             .add_watch(
-                crate::fs_notify::InodeKey::at(directory.as_fd(), c"main.db").unwrap(),
+                crate::fs_notify::InodeKey::at(directory.host(), c"main.db").unwrap(),
                 crate::fs_notify::IN_DELETE_SELF,
             )
             .unwrap();
@@ -1252,7 +1183,7 @@ mod tests {
         let instance = crate::fs_notify::Instance::new();
         let wd = instance
             .add_watch(
-                crate::fs_notify::InodeKey::at(directory.as_fd(), c"main.db").unwrap(),
+                crate::fs_notify::InodeKey::at(directory.host(), c"main.db").unwrap(),
                 crate::fs_notify::IN_DELETE_SELF,
             )
             .unwrap();
@@ -1410,6 +1341,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn capability_vfs_stays_in_held_directory_after_path_replacement() {
         let fixture = Fixture::new("parent_swap");
@@ -1434,6 +1366,7 @@ mod tests {
         assert!(!outside.join("main.db-shm").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn capability_vfs_rejects_a_final_database_symlink() {
         let fixture = Fixture::new("leaf_symlink");
@@ -1499,6 +1432,7 @@ mod tests {
         first.connection().execute_batch("COMMIT;").unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn capability_vfs_ofd_locks_conflict_with_external_posix_locks() {
         if let Some(database_path) = std::env::var_os("WINEDROID_SQLITE_POSIX_LOCK_CHILD") {
@@ -1508,17 +1442,26 @@ mod tests {
                 .open(database_path)
                 .unwrap();
             let mut lock = libc::flock {
-                l_start: RESERVED_BYTE,
+                l_start: RESERVED_BYTE as libc::off_t,
                 l_len: 1,
                 l_pid: 0,
                 l_type: libc::F_WRLCK as i16,
                 l_whence: libc::SEEK_SET as i16,
             };
             assert_eq!(
-                unsafe { libc::fcntl(database.as_raw_fd(), libc::F_SETLK, &mut lock) },
+                unsafe {
+                    libc::fcntl(
+                        std::os::fd::AsRawFd::as_raw_fd(&database),
+                        libc::F_SETLK,
+                        &mut lock,
+                    )
+                },
                 -1
             );
-            assert!(matches!(last_errno(), libc::EACCES | libc::EAGAIN));
+            assert!(matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EACCES) | Some(libc::EAGAIN)
+            ));
             return;
         }
 
@@ -1600,14 +1543,19 @@ mod tests {
                 PathBuf::from(std::env::var_os("WINEDROID_SQLITE_DMS_CHILD_READY").unwrap());
             let release_path =
                 PathBuf::from(std::env::var_os("WINEDROID_SQLITE_DMS_CHILD_RELEASE").unwrap());
-            let shm = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(shm_path)
+            let shm_path = PathBuf::from(shm_path);
+            let parent = shm_path.parent().unwrap();
+            let leaf = CString::new(shm_path.file_name().unwrap().to_str().unwrap()).unwrap();
+            let directory = crate::host_fs::Dir::open_ambient(parent).unwrap();
+            let shm = directory
+                .open_child_file(
+                    &leaf,
+                    HostOpenFlags::READ
+                        .union(HostOpenFlags::WRITE)
+                        .union(HostOpenFlags::CREATE),
+                )
                 .unwrap();
-            set_lock(shm.as_raw_fd(), libc::F_WRLCK as i16, SHM_DMS_BYTE, 1).unwrap();
+            shm.lock(LockKind::Exclusive, SHM_DMS_BYTE, 1).unwrap();
             fs::write(&ready_path, b"ready").unwrap();
             for _ in 0..1_000 {
                 if release_path.exists() {
@@ -1660,7 +1608,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_unix_vfs_first_dms_holder_truncates_stale_shm() {
+    fn capability_vfs_first_dms_holder_truncates_stale_shm() {
         let fixture = Fixture::new("stale_shm");
         let shm_path = fixture.database_directory.join("main.db-shm");
         fs::write(&shm_path, vec![0xa5; 4096]).unwrap();
@@ -1694,20 +1642,31 @@ mod tests {
     }
 
     fn test_capability_file(state: &VfsState, name: &str) -> CapabilityFile {
+        let leaf = CString::new(name).unwrap();
+        let handle = state
+            .directory
+            .host()
+            .open_child_file(
+                &leaf,
+                HostOpenFlags::READ
+                    .union(HostOpenFlags::WRITE)
+                    .union(HostOpenFlags::CREATE),
+            )
+            .unwrap();
+        let identity = handle.identity().unwrap();
         CapabilityFile {
             base: ffi::sqlite3_file {
                 pMethods: ptr::null(),
             },
             state,
-            fd: -1,
+            handle,
             writable: false,
-            name: CString::new(name).unwrap(),
-            device: 0,
-            inode: 0,
+            name: leaf,
+            identity,
             sync_parent: false,
             lock_level: ffi::SQLITE_LOCK_NONE,
             chunk_size: 0,
-            shm_fd: -1,
+            shm: None,
             shm_name: None,
             shm_maps: Vec::new(),
             _hold: None,
