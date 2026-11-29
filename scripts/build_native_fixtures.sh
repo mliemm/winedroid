@@ -151,8 +151,9 @@ build_variant() {
         sprintf srand srand48 strcasecmp strcasestr strcat strchr strcmp strcpy strerror strerror_r strlcat strlcpy strlen \
         strncasecmp strstr strtod strtok_r strtol strtoul strxfrm sysconf tolower toupper isalnum ispunct isspace isxdigit isalpha isdigit setlocale newlocale uselocale freelocale __ctype_get_mb_cur_max localeconv mbrtowc wcrtomb btowc wctob mbsinit mbtowc wctomb wcslen wcscmp wcsncmp wcschr wcsrchr wcscpy wcscat wmemcmp wmemchr wmemset wcsncpy tzset localtime_r mktime strftime ctime_r +_ctype_ +tzname +timezone +daylight timegm unsetenv usleep vsnprintf vsprintf
     make_stub libm.so "$work/stubs_core" atan2 copysignl fabsl feclearexcept fegetenv fegetround feraiseexcept fesetenv fesetround \
-        fetestexcept fma fmax frexp hypot ilogb ilogbf ldexp lgamma lgamma_r llround lrint modf nan nanf nearbyint pow \
-        powf round scalbln sin sincos sqrtf +signgam
+        fetestexcept fma fmal fmax frexp frexpl hypot ilogb ilogbf ilogbl ldexp ldexpl lgamma lgamma_r lgammal llrintl llround llroundl \
+        lrint lrintl lround lroundl modf modfl nan nanf nanl nearbyint nexttoward nexttowardf pow powf powl remquol round scalbln scalblnl \
+        scalbnl sin sinl sincos sqrtf sqrtl +signgam
     make_stub liblog.so "$work/stubs_core" __android_log_buf_write __android_log_print __android_log_set_default_tag \
         __android_log_set_minimum_priority __android_log_write __android_log_assert __android_log_set_logger
     make_stub libdl.so "$work/stubs_core" dl_iterate_phdr dladdr dlclose dlerror dlopen dlsym

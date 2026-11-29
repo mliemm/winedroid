@@ -576,6 +576,208 @@ impl DexProgram {
         self.allocate_array(format!("[{component_descriptor}"), length)
     }
 
+    // cite: libcore Array.java#getLength
+    pub(super) fn reflect_array_get_length(
+        &self,
+        invocation: &DexInvocation,
+    ) -> Option<DexExecutionResult> {
+        let [array] = invocation.arguments.as_slice() else {
+            return None;
+        };
+        let Some(descriptor) = value_class_descriptor(array) else {
+            return self.reflect_array_bad_array(array);
+        };
+        if !descriptor.starts_with('[') {
+            return self.reflect_array_bad_array(array);
+        }
+        let length = self.array_length(array)?;
+
+        Some(DexExecutionResult::Int(length))
+    }
+
+    // cite: libcore Array.java#get
+    pub(super) fn reflect_array_get(
+        &self,
+        invocation: &DexInvocation,
+    ) -> Option<DexExecutionResult> {
+        let [array, index] = invocation.arguments.as_slice() else {
+            return None;
+        };
+        let DexValue::Int(index) = index else {
+            return None;
+        };
+        let Some(descriptor) = value_class_descriptor(array) else {
+            return self.reflect_array_bad_array(array);
+        };
+        let Some(component) = array_component_descriptor(descriptor) else {
+            return self.reflect_array_bad_array(array);
+        };
+        let length = self.array_length(array)?;
+        if *index < 0 || *index >= length {
+            return Some(self.reflect_array_index_out_of_bounds(*index, length));
+        }
+        let value = self.read_array_value(array, *index)?;
+        if component.starts_with('L') || component.starts_with('[') {
+            return Some(DexExecutionResult::Value(value));
+        }
+
+        Some(DexExecutionResult::Value(box_primitive_value(
+            component, value,
+        )?))
+    }
+
+    // cite: libcore Array.java#getBoolean, getByte, getChar, getShort, getInt, getLong, getFloat, getDouble
+    pub(super) fn reflect_array_get_primitive(
+        &self,
+        invocation: &DexInvocation,
+        primitive: ReflectArrayPrimitive,
+    ) -> Option<DexExecutionResult> {
+        let [array, index] = invocation.arguments.as_slice() else {
+            return None;
+        };
+        let DexValue::Int(index) = index else {
+            return None;
+        };
+        let Some(descriptor) = value_class_descriptor(array) else {
+            return self.reflect_array_bad_array(array);
+        };
+        let Some(component) = array_component_descriptor(descriptor) else {
+            return self.reflect_array_bad_array(array);
+        };
+        if !primitive.reads_component(component) {
+            return self.reflect_array_bad_array(array);
+        }
+        let length = self.array_length(array)?;
+        if *index < 0 || *index >= length {
+            return Some(self.reflect_array_index_out_of_bounds(*index, length));
+        }
+        let value = self.read_array_value(array, *index)?;
+        let number = reflect_array_number(component, &value)?;
+
+        Some(primitive.result(number))
+    }
+
+    // cite: libcore Array.java#set
+    pub(super) fn reflect_array_set(
+        &self,
+        invocation: &DexInvocation,
+    ) -> Option<DexExecutionResult> {
+        let [array, index, value] = invocation.arguments.as_slice() else {
+            return None;
+        };
+        let DexValue::Int(index) = index else {
+            return None;
+        };
+        let Some(descriptor) = value_class_descriptor(array) else {
+            return self.reflect_array_bad_array(array);
+        };
+        let Some(component) = array_component_descriptor(descriptor) else {
+            return self.reflect_array_bad_array(array);
+        };
+        let length = self.array_length(array)?;
+        if *index < 0 || *index >= length {
+            return Some(self.reflect_array_index_out_of_bounds(*index, length));
+        }
+        if component.starts_with('L') || component.starts_with('[') {
+            if !matches!(value, DexValue::Null) && !self.value_matches_type(value, component) {
+                return self.reflect_array_bad_array(array);
+            }
+            self.write_array_value(array, *index, value.clone())?;
+
+            return Some(DexExecutionResult::Void);
+        }
+        if matches!(value, DexValue::Null) {
+            return Some(self.reflect_array_throw(
+                "Ljava/lang/IllegalArgumentException;",
+                Some("Primitive array can't take null values.".to_owned()),
+            ));
+        }
+        let Some((primitive, number)) = reflect_array_boxed_number(value) else {
+            return Some(DexExecutionResult::Void);
+        };
+        if !primitive.writes_component(component) {
+            return self.reflect_array_bad_array(array);
+        }
+        let stored = reflect_array_stored_value(component, number)?;
+        self.write_array_value(array, *index, stored)?;
+
+        Some(DexExecutionResult::Void)
+    }
+
+    // cite: libcore Array.java#setBoolean, setByte, setChar, setShort, setInt, setLong, setFloat, setDouble
+    pub(super) fn reflect_array_set_primitive(
+        &self,
+        invocation: &DexInvocation,
+        primitive: ReflectArrayPrimitive,
+    ) -> Option<DexExecutionResult> {
+        let [array, index, value] = invocation.arguments.as_slice() else {
+            return None;
+        };
+        let DexValue::Int(index) = index else {
+            return None;
+        };
+        let Some(descriptor) = value_class_descriptor(array) else {
+            return self.reflect_array_bad_array(array);
+        };
+        let Some(component) = array_component_descriptor(descriptor) else {
+            return self.reflect_array_bad_array(array);
+        };
+        if !primitive.writes_component(component) {
+            return self.reflect_array_bad_array(array);
+        }
+        let length = self.array_length(array)?;
+        if *index < 0 || *index >= length {
+            return Some(self.reflect_array_index_out_of_bounds(*index, length));
+        }
+        let number = primitive.number(value)?;
+        let stored = reflect_array_stored_value(component, number)?;
+        self.write_array_value(array, *index, stored)?;
+
+        Some(DexExecutionResult::Void)
+    }
+
+    fn reflect_array_index_out_of_bounds(&self, index: i32, length: i32) -> DexExecutionResult {
+        // cite: art common_throws.cc#ThrowArrayIndexOutOfBoundsException
+        self.reflect_array_throw(
+            "Ljava/lang/ArrayIndexOutOfBoundsException;",
+            Some(format!("length={length}; index={index}")),
+        )
+    }
+
+    // cite: libcore Array.java#badArray, notAnArray, incompatibleType
+    fn reflect_array_bad_array(&self, array: &DexValue) -> Option<DexExecutionResult> {
+        if matches!(array, DexValue::Null) {
+            return Some(self.reflect_array_throw(
+                "Ljava/lang/NullPointerException;",
+                Some("array == null".to_owned()),
+            ));
+        }
+        let descriptor = value_class_descriptor(array)?;
+        let class_name = self.class_to_string_descriptor(descriptor)?;
+        if descriptor.starts_with('[') {
+            return Some(self.reflect_array_throw(
+                "Ljava/lang/IllegalArgumentException;",
+                Some(format!("Array has incompatible type: {class_name}")),
+            ));
+        }
+
+        Some(self.reflect_array_throw(
+            "Ljava/lang/IllegalArgumentException;",
+            Some(format!("Not an array: {class_name}")),
+        ))
+    }
+
+    fn reflect_array_throw(
+        &self,
+        class_descriptor: &str,
+        detail_message: Option<String>,
+    ) -> DexExecutionResult {
+        DexExecutionResult::Throw(self.allocate_generated_exception(DexGeneratedException {
+            class_descriptor: class_descriptor.to_owned(),
+            detail_message,
+        }))
+    }
+
     pub(super) fn class_get_superclass(&self, invocation: &DexInvocation) -> Option<DexValue> {
         let descriptor = class_reference_descriptor(invocation)?;
 
@@ -914,13 +1116,23 @@ impl DexProgram {
 
     pub(super) fn class_to_string(&self, invocation: &DexInvocation) -> Option<String> {
         let descriptor = class_reference_descriptor(invocation)?;
+
+        self.class_to_string_descriptor(descriptor)
+    }
+
+    // cite: libcore Class.java#toString
+    fn class_to_string_descriptor(&self, descriptor: &str) -> Option<String> {
         let name = class_display_name(descriptor)?;
 
         if is_primitive_descriptor(descriptor) {
             return Some(name);
         }
 
-        if self.class_is_interface(invocation)? != 0 {
+        let is_interface = self
+            .load_class(descriptor)
+            .map(|loaded_class| (loaded_class.class_def.access_flags & JAVA_ACC_INTERFACE) != 0)
+            .unwrap_or_else(|| is_bootstrap_interface_descriptor(descriptor));
+        if is_interface {
             return Some(format!("interface {name}"));
         }
 
@@ -1498,7 +1710,9 @@ pub(super) fn class_get_name(invocation: &DexInvocation) -> Option<String> {
 
     let descriptor = class_reference_descriptor(invocation)?;
 
-    descriptor_to_java_name(descriptor)
+    // cite: art class.cc#ComputeName
+    // cite: art descriptors_names.cc#DescriptorToDot
+    class_display_name(descriptor)
 }
 
 fn class_display_name(descriptor: &str) -> Option<String> {
@@ -2038,7 +2252,11 @@ impl DexProgram {
 }
 
 pub(super) fn box_reflected_field_value(field: &DexFieldId, value: DexValue) -> Option<DexValue> {
-    match field.type_descriptor.as_str() {
+    box_primitive_value(&field.type_descriptor, value)
+}
+
+pub(super) fn box_primitive_value(type_descriptor: &str, value: DexValue) -> Option<DexValue> {
+    match type_descriptor {
         "Z" => match value {
             DexValue::Int(0) => Some(DexValue::Reference(std::rc::Rc::from(
                 "Ljava/lang/Boolean;:false",
@@ -2108,6 +2326,243 @@ pub(super) fn box_reflected_field_value(field: &DexFieldId, value: DexValue) -> 
             }
         },
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReflectArrayPrimitive {
+    Boolean,
+    Byte,
+    Char,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+}
+
+impl ReflectArrayPrimitive {
+    // cite: libcore Array.java#getBoolean, getByte, getChar, getShort, getInt, getLong, getFloat, getDouble
+    fn reads_component(self, component: &str) -> bool {
+        match self {
+            Self::Boolean => component == "Z",
+            Self::Byte => component == "B",
+            Self::Char => component == "C",
+            Self::Short => matches!(component, "S" | "B"),
+            Self::Int => matches!(component, "I" | "B" | "C" | "S"),
+            Self::Long => matches!(component, "J" | "B" | "C" | "I" | "S"),
+            Self::Float => matches!(component, "F" | "B" | "C" | "I" | "J" | "S"),
+            Self::Double => matches!(component, "D" | "B" | "C" | "F" | "I" | "J" | "S"),
+        }
+    }
+
+    // cite: libcore Array.java#setBoolean, setByte, setChar, setShort, setInt, setLong, setFloat, setDouble
+    fn writes_component(self, component: &str) -> bool {
+        match self {
+            Self::Boolean => component == "Z",
+            Self::Byte => matches!(component, "B" | "D" | "F" | "I" | "J" | "S"),
+            Self::Char => matches!(component, "C" | "D" | "F" | "I" | "J"),
+            Self::Short => matches!(component, "S" | "D" | "F" | "I" | "J"),
+            Self::Int => matches!(component, "I" | "D" | "F" | "J"),
+            Self::Long => matches!(component, "J" | "D" | "F"),
+            Self::Float => matches!(component, "F" | "D"),
+            Self::Double => component == "D",
+        }
+    }
+
+    fn result(self, number: ReflectArrayNumber) -> DexExecutionResult {
+        match self {
+            Self::Boolean | Self::Byte | Self::Char | Self::Short | Self::Int => {
+                DexExecutionResult::Int(number.as_i32())
+            }
+            Self::Long => DexExecutionResult::Value(DexValue::Long(number.as_i64())),
+            Self::Float => DexExecutionResult::Value(DexValue::Float(number.as_f32())),
+            Self::Double => {
+                DexExecutionResult::Value(DexValue::Long(number.as_f64().to_bits() as i64))
+            }
+        }
+    }
+
+    fn number(self, value: &DexValue) -> Option<ReflectArrayNumber> {
+        match self {
+            Self::Boolean => match value {
+                DexValue::Int(value) => Some(ReflectArrayNumber::Int(i32::from(*value != 0))),
+                _ => None,
+            },
+            Self::Byte => match value {
+                DexValue::Int(value) => Some(ReflectArrayNumber::Int(i32::from(*value as i8))),
+                _ => None,
+            },
+            Self::Char => match value {
+                DexValue::Int(value) => Some(ReflectArrayNumber::Int(i32::from(*value as u16))),
+                _ => None,
+            },
+            Self::Short => match value {
+                DexValue::Int(value) => Some(ReflectArrayNumber::Int(i32::from(*value as i16))),
+                _ => None,
+            },
+            Self::Int => match value {
+                DexValue::Int(value) => Some(ReflectArrayNumber::Int(*value)),
+                _ => None,
+            },
+            Self::Long => match value {
+                DexValue::Long(value) => Some(ReflectArrayNumber::Long(*value)),
+                _ => None,
+            },
+            Self::Float => match value {
+                DexValue::Float(value) => Some(ReflectArrayNumber::Float(*value)),
+                DexValue::Int(bits) => {
+                    Some(ReflectArrayNumber::Float(f32::from_bits(*bits as u32)))
+                }
+                _ => None,
+            },
+            Self::Double => match value {
+                DexValue::Long(bits) => {
+                    Some(ReflectArrayNumber::Double(f64::from_bits(*bits as u64)))
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReflectArrayNumber {
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+}
+
+impl ReflectArrayNumber {
+    fn as_i32(self) -> i32 {
+        match self {
+            Self::Int(value) => value,
+            Self::Long(value) => value as i32,
+            Self::Float(value) => value as i32,
+            Self::Double(value) => value as i32,
+        }
+    }
+
+    fn as_i64(self) -> i64 {
+        match self {
+            Self::Int(value) => i64::from(value),
+            Self::Long(value) => value,
+            Self::Float(value) => value as i64,
+            Self::Double(value) => value as i64,
+        }
+    }
+
+    fn as_f32(self) -> f32 {
+        match self {
+            Self::Int(value) => value as f32,
+            Self::Long(value) => value as f32,
+            Self::Float(value) => value,
+            Self::Double(value) => value as f32,
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(value) => f64::from(value),
+            Self::Long(value) => value as f64,
+            Self::Float(value) => f64::from(value),
+            Self::Double(value) => value,
+        }
+    }
+}
+
+fn reflect_array_primitive_for_component(component: &str) -> Option<ReflectArrayPrimitive> {
+    match component {
+        "Z" => Some(ReflectArrayPrimitive::Boolean),
+        "B" => Some(ReflectArrayPrimitive::Byte),
+        "C" => Some(ReflectArrayPrimitive::Char),
+        "S" => Some(ReflectArrayPrimitive::Short),
+        "I" => Some(ReflectArrayPrimitive::Int),
+        "J" => Some(ReflectArrayPrimitive::Long),
+        "F" => Some(ReflectArrayPrimitive::Float),
+        "D" => Some(ReflectArrayPrimitive::Double),
+        _ => None,
+    }
+}
+
+fn reflect_array_number(component: &str, value: &DexValue) -> Option<ReflectArrayNumber> {
+    reflect_array_primitive_for_component(component)?.number(value)
+}
+
+fn reflect_array_stored_value(component: &str, number: ReflectArrayNumber) -> Option<DexValue> {
+    match component {
+        "Z" => Some(DexValue::Int(i32::from(number.as_i32() != 0))),
+        "B" => Some(DexValue::Int(i32::from(number.as_i32() as i8))),
+        "C" => Some(DexValue::Int(i32::from(number.as_i32() as u16))),
+        "S" => Some(DexValue::Int(i32::from(number.as_i32() as i16))),
+        "I" => Some(DexValue::Int(number.as_i32())),
+        "J" => Some(DexValue::Long(number.as_i64())),
+        "F" => Some(DexValue::Int(number.as_f32().to_bits() as i32)),
+        "D" => Some(DexValue::Long(number.as_f64().to_bits() as i64)),
+        _ => None,
+    }
+}
+
+fn reflect_array_boxed_number(
+    value: &DexValue,
+) -> Option<(ReflectArrayPrimitive, ReflectArrayNumber)> {
+    let DexValue::Reference(reference) = value else {
+        return None;
+    };
+    if reference.as_ref() == "Ljava/lang/Boolean;:true" {
+        return Some((ReflectArrayPrimitive::Boolean, ReflectArrayNumber::Int(1)));
+    }
+    if reference.as_ref() == "Ljava/lang/Boolean;:false" {
+        return Some((ReflectArrayPrimitive::Boolean, ReflectArrayNumber::Int(0)));
+    }
+    if let Some(payload) = reference.strip_prefix("Ljava/lang/Byte;:") {
+        return Some((
+            ReflectArrayPrimitive::Byte,
+            ReflectArrayNumber::Int(payload.parse().ok()?),
+        ));
+    }
+    if let Some(payload) = reference.strip_prefix("Ljava/lang/Character;:") {
+        return Some((
+            ReflectArrayPrimitive::Char,
+            ReflectArrayNumber::Int(payload.parse().ok()?),
+        ));
+    }
+    if let Some(payload) = reference.strip_prefix("Ljava/lang/Short;:") {
+        return Some((
+            ReflectArrayPrimitive::Short,
+            ReflectArrayNumber::Int(payload.parse().ok()?),
+        ));
+    }
+    if let Some(payload) = reference.strip_prefix("Ljava/lang/Integer;:") {
+        return Some((
+            ReflectArrayPrimitive::Int,
+            ReflectArrayNumber::Int(payload.parse().ok()?),
+        ));
+    }
+    if let Some(payload) = reference.strip_prefix("Ljava/lang/Long;:") {
+        return Some((
+            ReflectArrayPrimitive::Long,
+            ReflectArrayNumber::Long(payload.parse().ok()?),
+        ));
+    }
+    if let Some(payload) = reference.strip_prefix("Ljava/lang/Float;:") {
+        let bits = u32::from_str_radix(payload, 16).ok()?;
+
+        return Some((
+            ReflectArrayPrimitive::Float,
+            ReflectArrayNumber::Float(f32::from_bits(bits)),
+        ));
+    }
+    if let Some(payload) = reference.strip_prefix("Ljava/lang/Double;:") {
+        let bits = u64::from_str_radix(payload, 16).ok()?;
+
+        return Some((
+            ReflectArrayPrimitive::Double,
+            ReflectArrayNumber::Double(f64::from_bits(bits)),
+        ));
+    }
+
+    None
 }
 
 pub(super) fn reflect_field_get_name(invocation: &DexInvocation) -> Option<String> {
@@ -2307,11 +2762,19 @@ pub(super) fn class_reference_descriptor(invocation: &DexInvocation) -> Option<&
 }
 
 pub(super) fn class_reference_descriptor_from_value(value: &DexValue) -> Option<&str> {
-    let DexValue::Reference(reference) = value else {
-        return None;
-    };
-
-    reference.strip_prefix("Ljava/lang/Class;:")
+    match value {
+        DexValue::Reference(reference) => reference.strip_prefix("Ljava/lang/Class;:"),
+        DexValue::Object(object) if object.class_descriptor.as_ref() == "Ljava/lang/Class;" => {
+            Some(object.class_descriptor.as_ref())
+        }
+        DexValue::Uninitialized
+        | DexValue::Null
+        | DexValue::Int(_)
+        | DexValue::Long(_)
+        | DexValue::Float(_)
+        | DexValue::String(_)
+        | DexValue::Object(_) => None,
+    }
 }
 
 pub(super) fn object_get_class(invocation: &DexInvocation) -> Option<DexValue> {
@@ -2354,4 +2817,126 @@ fn is_boot_class_path_package_descriptor(descriptor: &str) -> bool {
     ]
     .iter()
     .any(|prefix| descriptor.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class_get_name_method() -> DexMethodId {
+        DexMethodId {
+            class_descriptor: "Ljava/lang/Class;".to_owned(),
+            name: "getName".to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: "L".to_owned(),
+                return_type: "Ljava/lang/String;".to_owned(),
+                parameters: Vec::new(),
+            },
+        }
+    }
+
+    fn class_invocation(receiver: DexValue) -> DexInvocation {
+        DexInvocation {
+            kind: DexInvokeKind::Virtual,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: smallvec::smallvec![receiver],
+        }
+    }
+
+    fn class_reference(descriptor: &str) -> DexValue {
+        DexValue::Reference(std::rc::Rc::from(format!("Ljava/lang/Class;:{descriptor}")))
+    }
+
+    fn class_object() -> DexValue {
+        DexValue::Object(DexObjectRef {
+            id: 1,
+            class_descriptor: std::rc::Rc::from("Ljava/lang/Class;"),
+        })
+    }
+
+    fn class_name(receiver: DexValue) -> Option<DexExecutionResult> {
+        let program = DexProgram::new(Vec::new());
+
+        program.invoke_builtin_method(&class_get_name_method(), Some(&class_invocation(receiver)))
+    }
+
+    #[test]
+    fn art_class_cc_compute_name_returns_binary_name_for_class_reference() {
+        assert_eq!(
+            class_name(class_reference("Landroidx/work/Worker;")),
+            Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from("androidx.work.Worker")
+            )))
+        );
+        assert_eq!(
+            class_name(class_reference("Ljava/lang/String;")),
+            Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from("java.lang.String")
+            )))
+        );
+    }
+
+    #[test]
+    fn art_class_cc_compute_name_returns_keyword_for_primitive_class_reference() {
+        for (descriptor, expected) in [
+            ("Z", "boolean"),
+            ("B", "byte"),
+            ("C", "char"),
+            ("S", "short"),
+            ("I", "int"),
+            ("J", "long"),
+            ("F", "float"),
+            ("D", "double"),
+            ("V", "void"),
+        ] {
+            assert_eq!(
+                class_name(class_reference(descriptor)),
+                Some(DexExecutionResult::Value(DexValue::String(
+                    std::rc::Rc::from(expected)
+                ))),
+                "descriptor {descriptor}"
+            );
+        }
+    }
+
+    #[test]
+    fn art_class_cc_compute_name_returns_dotted_array_descriptor_for_array_class_reference() {
+        assert_eq!(
+            class_name(class_reference("[Ljava/lang/String;")),
+            Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from("[Ljava.lang.String;")
+            )))
+        );
+        assert_eq!(
+            class_name(class_reference("[I")),
+            Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from("[I")
+            )))
+        );
+    }
+
+    #[test]
+    fn art_class_cc_compute_name_returns_binary_name_for_allocated_class_object() {
+        assert_eq!(
+            class_name(class_object()),
+            Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from("java.lang.Class")
+            )))
+        );
+    }
+
+    #[test]
+    fn art_class_cc_compute_name_returns_none_for_non_class_receiver() {
+        assert_eq!(
+            class_name(DexValue::Object(DexObjectRef {
+                id: 2,
+                class_descriptor: std::rc::Rc::from("Lcom/example/NotAClass;"),
+            })),
+            None
+        );
+        assert_eq!(class_name(DexValue::Int(7)), None);
+        assert_eq!(class_name(DexValue::Null), None);
+    }
 }

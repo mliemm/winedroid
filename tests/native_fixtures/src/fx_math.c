@@ -50,6 +50,34 @@ int fx_signbit(double value) { return signbit(value); }
 long double fx_fabsl(long double value) { return fabsl(value); }
 long double fx_copysignl(long double magnitude, long double sign) { return copysignl(magnitude, sign); }
 
+long double fx_sinl(long double value) { return sinl(value); }
+long double fx_sqrtl(long double value) { return sqrtl(value); }
+long double fx_powl(long double base, long double exponent) { return powl(base, exponent); }
+long double fx_fmal(long double a, long double b, long double c) { return fmal(a, b, c); }
+long double fx_frexpl(long double value, int *exponent) { return frexpl(value, exponent); }
+long double fx_modfl(long double value, long double *whole) { return modfl(value, whole); }
+long double fx_remquol(long double x, long double y, int *quotient) { return remquol(x, y, quotient); }
+long double fx_ldexpl(long double value, int exponent) { return ldexpl(value, exponent); }
+long double fx_scalbnl(long double value, int exponent) { return scalbnl(value, exponent); }
+long double fx_scalblnl(long double value, long exponent) { return scalblnl(value, exponent); }
+long double fx_nanl(const char *text) { return nanl(text); }
+
+long double fx_lgammal(long double value, int *sign)
+{
+    long double result = lgammal(value);
+    *sign = signgam;
+    return result;
+}
+
+int fx_ilogbl(long double value) { return ilogbl(value); }
+long fx_lrintl(long double value) { return lrintl(value); }
+long long fx_llrintl(long double value) { return llrintl(value); }
+long fx_lroundl(long double value) { return lroundl(value); }
+long long fx_llroundl(long double value) { return llroundl(value); }
+
+double fx_nexttoward(double value, long double toward) { return nexttoward(value, toward); }
+float fx_nexttowardf(float value, long double toward) { return nexttowardf(value, toward); }
+
 int fx_round_trip(int mode)
 {
     int previous = fegetround();

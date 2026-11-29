@@ -311,18 +311,22 @@ impl Loader {
         })
     }
 
-    fn record_patch(&self, path: &str, counts: PatchCounts) {
+    fn record_patch(&self, path: &str, counts: PatchCounts) -> Result<()> {
         if counts.x18_writes == 0 {
-            return;
+            return Ok(());
         }
-        crate::missing::record_from_error_message(&format!(
-            "guest code writes x18 in {path}; next missing primitive: guest write to x18"
-        ));
+        let message =
+            format!("guest code writes x18 in {path}; next missing primitive: guest write to x18");
+        if self.strict {
+            return Err(WinedroidError::new(message));
+        }
+        crate::missing::record_from_error_message(&message);
         self.report
             .lock()
             .expect("load report")
             .x18_writes
             .push((path.to_string(), counts.x18_writes));
+        Ok(())
     }
 
     fn link_group(&self, guard: &Guard, root: ModuleId) -> Result<()> {
@@ -361,7 +365,7 @@ impl Loader {
                 relocate_all(&mut context, &guest.dynamic)?;
             }
             let counts = self.patcher.patch(&guest.mapped, &guest.elf)?;
-            self.record_patch(&path, counts);
+            self.record_patch(&path, counts)?;
             guest.mapped.protect_final(&guest.elf)?;
             guest.mapped.protect_relro(&guest.elf)?;
             guard.borrow_mut().module_mut(*id).descriptors = descriptors;

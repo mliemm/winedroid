@@ -503,3 +503,233 @@ fn libm_long_double_fabsl_and_copysignl_operate_on_binary128_bits() {
         super::quad::f64_to_quad(-3.0)
     );
 }
+
+fn quad_of(value: f64) -> u128 {
+    super::quad::f64_to_quad(value)
+}
+
+fn quad_result(bridged: &Bridged, name: &str, arguments: &[u128]) -> u128 {
+    let mut call = bridged.call(name);
+    for argument in arguments {
+        call = call.quad(*argument);
+    }
+    call.invoke().unwrap().quad()
+}
+
+#[test]
+fn libm_long_double_handlers_return_the_double_result_widened_to_binary128() {
+    let bridged = math();
+
+    // cite: bionic math.h#sqrtl, powl, fmal, ldexpl, scalbnl, scalblnl
+    assert_eq!(
+        quad_result(&bridged, "fx_sqrtl", &[quad_of(2.25)]),
+        quad_of(1.5)
+    );
+    assert_eq!(
+        quad_result(&bridged, "fx_powl", &[quad_of(2.0), quad_of(10.0)]),
+        quad_of(1024.0)
+    );
+    assert_eq!(
+        quad_result(
+            &bridged,
+            "fx_fmal",
+            &[quad_of(2.0), quad_of(3.0), quad_of(4.0)]
+        ),
+        quad_of(10.0)
+    );
+    assert_eq!(
+        bridged
+            .call("fx_ldexpl")
+            .quad(quad_of(1.5))
+            .i32(4)
+            .invoke()
+            .unwrap()
+            .quad(),
+        quad_of(24.0)
+    );
+    assert_eq!(
+        bridged
+            .call("fx_scalbnl")
+            .quad(quad_of(1.0))
+            .i32(10)
+            .invoke()
+            .unwrap()
+            .quad(),
+        quad_of(1024.0)
+    );
+    assert_eq!(
+        bridged
+            .call("fx_scalblnl")
+            .quad(quad_of(1.0))
+            .int(100)
+            .invoke()
+            .unwrap()
+            .quad(),
+        quad_of(2f64.powi(100))
+    );
+}
+
+#[test]
+fn libm_long_double_handlers_refuse_arguments_beyond_double_precision() {
+    let bridged = math();
+    let beyond_double = (0x3fffu128 << 112) | 1;
+
+    assert_eq!(
+        quad_result(&bridged, "fx_sinl", &[beyond_double]),
+        0,
+        "the diagnostic zero for a long double return"
+    );
+    assert_eq!(
+        quad_result(&bridged, "fx_powl", &[quad_of(2.0), beyond_double]),
+        0
+    );
+
+    let entries = crate::missing::recorded_entries();
+    for name in ["sinl", "powl"] {
+        let primitive = format!("libm {name} beyond the double precision long double model");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.primitive == primitive)
+            .unwrap_or_else(|| panic!("{primitive} should be recorded"));
+        assert!(entry.first_detail.contains("53 significand bits"));
+    }
+}
+
+#[test]
+fn libm_long_double_integer_handlers_return_the_abi_integer_type() {
+    let bridged = math();
+    let ilogbl = |value: u128| {
+        bridged
+            .call("fx_ilogbl")
+            .quad(value)
+            .invoke()
+            .unwrap()
+            .i32()
+    };
+    let integer =
+        |name: &str, value: u128| bridged.call(name).quad(value).invoke().unwrap().u64() as i64;
+
+    // cite: bionic math.h#FP_ILOGB0, FP_ILOGBNAN
+    assert_eq!(ilogbl(quad_of(8.0)), 3);
+    assert_eq!(ilogbl(0), -0x7FFF_FFFF);
+    assert_eq!(ilogbl(quad_of(f64::NAN)), 0x7FFF_FFFF);
+    assert_eq!(ilogbl(quad_of(f64::INFINITY)), 0x7FFF_FFFF);
+
+    // cite: bionic s_llrintl.c#llrintl
+    assert_eq!(integer("fx_llrintl", quad_of(2.5)), 2);
+    // cite: bionic s_lrintl.c#lrintl
+    assert_eq!(integer("fx_lrintl", quad_of(2.5)), 2);
+    // cite: bionic s_llroundl.c#llroundl
+    assert_eq!(integer("fx_llroundl", quad_of(-2.5)), -3);
+    // cite: bionic s_lroundl.c#lroundl
+    assert_eq!(integer("fx_lroundl", quad_of(-2.5)), -3);
+}
+
+#[test]
+fn libm_long_double_pointer_result_handlers_write_the_out_parameters() {
+    let bridged = math();
+    let (mut exponent, mut quotient, mut sign) = (0i32, 0i32, 0i32);
+    let mut whole = 0u128;
+
+    // cite: bionic s_frexpl.c#frexpl
+    assert_eq!(
+        bridged
+            .call("fx_frexpl")
+            .quad(quad_of(8.0))
+            .ptr(&mut exponent as *mut i32 as usize)
+            .invoke()
+            .unwrap()
+            .quad(),
+        quad_of(0.5)
+    );
+    assert_eq!(exponent, 4);
+
+    // cite: bionic s_modfl.c#modfl
+    assert_eq!(
+        bridged
+            .call("fx_modfl")
+            .quad(quad_of(-3.75))
+            .ptr(&mut whole as *mut u128 as usize)
+            .invoke()
+            .unwrap()
+            .quad(),
+        quad_of(-0.75)
+    );
+    assert_eq!(whole, quad_of(-3.0));
+
+    // cite: bionic s_remquol.c#remquol
+    assert_eq!(
+        bridged
+            .call("fx_remquol")
+            .quad(quad_of(7.0))
+            .quad(quad_of(2.0))
+            .ptr(&mut quotient as *mut i32 as usize)
+            .invoke()
+            .unwrap()
+            .quad(),
+        quad_of(-1.0)
+    );
+    assert_eq!(quotient & 7, 4);
+
+    // cite: bionic e_lgammal.c#lgammal
+    within(
+        super::quad::quad_to_f64_exact(
+            bridged
+                .call("fx_lgammal")
+                .quad(quad_of(-0.5))
+                .ptr(&mut sign as *mut i32 as usize)
+                .invoke()
+                .unwrap()
+                .quad(),
+        )
+        .unwrap(),
+        1.2655121234846454,
+    );
+    assert_eq!(sign, -1);
+}
+
+#[test]
+fn libm_nanl_places_hex_digits_as_a_payload_ored_into_the_binary128_quiet_nan_bits() {
+    let bridged = math();
+    let nanl = |text: &str| {
+        let text = std::ffi::CString::new(text).unwrap();
+        bridged
+            .call("fx_nanl")
+            .ptr(text.as_ptr() as usize)
+            .invoke()
+            .unwrap()
+            .quad()
+    };
+
+    // cite: bionic s_nanl.c#nanl
+    assert_eq!(nanl(""), (0x7fffu128 << 112) | (1u128 << 111));
+    assert_eq!(nanl("0xabc"), (0x7fffu128 << 112) | (1u128 << 111) | 0xabc);
+}
+
+#[test]
+fn libm_nexttoward_and_nexttowardf_read_the_long_double_second_argument() {
+    let bridged = math();
+
+    // cite: bionic s_nexttoward.c#nexttoward
+    assert_eq!(
+        bridged
+            .call("fx_nexttoward")
+            .f64(1.0)
+            .quad(quad_of(2.0))
+            .invoke()
+            .unwrap()
+            .f64(),
+        1.0 + f64::EPSILON
+    );
+    // cite: bionic s_nexttowardf.c#nexttowardf
+    assert_eq!(
+        bridged
+            .call("fx_nexttowardf")
+            .f32(1.0)
+            .quad(quad_of(2.0))
+            .invoke()
+            .unwrap()
+            .f32(),
+        1.0 + f32::EPSILON
+    );
+}

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::dl_api::DlHandle;
@@ -9,6 +10,7 @@ use super::fixture_elf::{
 use super::loader::Loader;
 use super::loader_test_support::{
     dlopen_without_constructors, fixture_dir, loader_for, take_recorded, unresolved_import_address,
+    TestProvider,
 };
 use super::tls_modules;
 use super::tp_veneer_tests::veneer_for;
@@ -270,6 +272,39 @@ fn bionic_text_patcher_reports_guest_writes_to_x18_per_library() {
         assert_eq!(writes.len(), 1, "{variant} {writes:?}");
         assert!(writes[0].0.ends_with("libfx_order_child.so"), "{variant}");
         assert_eq!(writes[0].1, 1, "{variant}");
+    }
+}
+
+#[test]
+fn bionic_strict_loader_refuses_a_library_that_writes_x18() {
+    for variant in VARIANTS {
+        let loader = Arc::new(
+            Loader::new(vec![fixture_dir(variant)], Box::new(TestProvider::new()))
+                .with_strict(true),
+        );
+        let error = loader
+            .dlopen(Some("libfx_order_child.so"), 2, None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("next missing primitive: guest write to x18"),
+            "{variant} {error}"
+        );
+        assert!(error.contains("libfx_order_child.so"), "{variant} {error}");
+    }
+}
+
+#[test]
+fn bionic_strict_loader_loads_a_library_without_x18_writes() {
+    for variant in VARIANTS {
+        let loader = Arc::new(
+            Loader::new(vec![fixture_dir(variant)], Box::new(TestProvider::new()))
+                .with_strict(true),
+        );
+        loader.dlopen(Some("libfx_reloc.so"), 2, None).unwrap();
+
+        assert!(loader.report().x18_writes.is_empty(), "{variant}");
     }
 }
 

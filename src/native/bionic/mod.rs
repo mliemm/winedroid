@@ -55,6 +55,7 @@ pub mod net_if;
 pub mod net_ioctl;
 pub mod netdb;
 pub mod poll;
+pub mod posix_timer;
 pub mod prctl;
 pub mod printf;
 pub mod printf_handlers;
@@ -156,6 +157,7 @@ pub fn register_libc_core() {
 
 fn register_thread_group() {
     pthread_attr::register();
+    pthread_sched::register();
     pthread_mutexattr::register();
     pthread_mutex::register();
     pthread_cond::register();
@@ -186,6 +188,7 @@ fn register_io_group() {
     fs_fcntl::register();
     eventfd::register();
     timerfd::register();
+    posix_timer::register();
     mmap::register();
     socket::register();
     inet::register();

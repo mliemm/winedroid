@@ -1,14 +1,19 @@
 use super::super::bridge::CallContext;
 use super::super::{guest_thread, thread_list};
-use super::abi_types::{EFAULT, EINVAL};
+use super::abi_types::{EAGAIN, EFAULT, EINVAL, ENOENT, EPERM};
 use super::current_thread;
 use super::export::in_libc;
 use super::fs_result::{linux_errno_of, missing};
-use super::guest_mem::{read_value, write_value};
+use super::guest_mem::{cstr_bytes, read_value, write_value};
 use super::sysinfo::sysctl_u64;
 
 const ESRCH: i32 = 3;
 const ECHILD: i32 = 10;
+
+// cite: bionic ptrace.h#PTRACE_PEEKTEXT, PTRACE_PEEKDATA, PTRACE_PEEKUSR
+const PTRACE_PEEKTEXT: i32 = 1;
+const PTRACE_PEEKDATA: i32 = 2;
+const PTRACE_PEEKUSR: i32 = 3;
 
 // cite: bionic resource.h#RLIMIT_CPU, RLIMIT_NOFILE, RLIMIT_AS, RLIM_NLIMITS, RLIM_INFINITY
 const RESOURCE_COUNT: i32 = 16;
@@ -193,6 +198,62 @@ fn alarm(context: &mut CallContext) {
     context.ret_u32(previous.it_value.tv_sec as u32 + partial);
 }
 
+fn fork(context: &mut CallContext) {
+    // cite: bionic fork.cpp#fork, __clone_for_fork
+    missing(
+        "fork",
+        "the runtime executes one process image and cannot duplicate it",
+    );
+    finish(context, Err(EAGAIN));
+}
+
+fn execlp(context: &mut CallContext) {
+    // cite: bionic exec.cpp#execlp, __execl, execvpe
+    let name = context.arg_ptr(0);
+    let mut args = context.varargs(2, 0);
+    let mut argv = vec![context.arg_ptr(1)];
+    loop {
+        let argument = args.next_ptr();
+        if argument == 0 {
+            break;
+        }
+        argv.push(argument);
+    }
+    if name == 0 || cstr_bytes(name).is_empty() {
+        finish(context, Err(ENOENT));
+        return;
+    }
+    missing(
+        "execlp",
+        &format!(
+            "execve cannot replace the process image; {} argv entries for {}",
+            argv.len(),
+            String::from_utf8_lossy(cstr_bytes(name))
+        ),
+    );
+    finish(context, Err(EPERM));
+}
+
+fn is_peek(request: i32) -> bool {
+    // cite: bionic ptrace.cpp#ptrace
+    matches!(request, PTRACE_PEEKTEXT | PTRACE_PEEKDATA | PTRACE_PEEKUSR)
+}
+
+fn ptrace(context: &mut CallContext) {
+    // cite: bionic ptrace.cpp#ptrace
+    let request = context.arg_i32(0);
+    let mut args = context.varargs(1, 0);
+    let pid = args.next_i32();
+    let address = args.next_ptr();
+    let _data = if is_peek(request) { 0 } else { args.next_ptr() };
+    missing(
+        "ptrace",
+        &format!("request {request} for pid {pid} at {address:#x}: the runtime traces no process"),
+    );
+    context.set_errno(EPERM);
+    context.ret_i64(-1);
+}
+
 pub fn register() {
     for name in ["getrlimit", "getrlimit64"] {
         in_libc(name, |context| {
@@ -217,6 +278,13 @@ pub fn register() {
         finish(context, outcome.map(thread_list::nice_of));
     });
     in_libc("alarm", alarm);
+    in_libc("fork", fork);
+    in_libc("execlp", execlp);
+    in_libc("getppid", |context| {
+        // cite: bionic SYSCALLS.TXT#getppid
+        context.ret_i32(unsafe { libc::getppid() });
+    });
+    in_libc("ptrace", ptrace);
     in_libc("waitpid", |context| {
         // cite: bionic wait.cpp#waitpid
         finish(context, Err(ECHILD));
@@ -225,6 +293,8 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
+
     use super::*;
     use crate::native::bridge::handler_address;
     use crate::native::bridge_test_support::register_all;
@@ -333,6 +403,72 @@ mod tests {
     fn a_process_that_cannot_create_children_has_none_to_wait_for() {
         // cite: bionic wait.cpp#waitpid
         assert_eq!(outcome(shim("waitpid").i32(-1).ptr(0).i32(0)), (-1, 10));
+    }
+
+    #[test]
+    fn fork_reports_the_platform_refusal_with_eagain_instead_of_a_child() {
+        // cite: bionic fork.cpp#fork, __clone_for_fork
+        assert_eq!(outcome(shim("fork")), (-1, 11));
+    }
+
+    #[test]
+    fn getppid_reports_the_host_parent_of_the_single_guest_process() {
+        // cite: bionic SYSCALLS.TXT#getppid
+        assert_eq!(shim("getppid").invoke().unwrap().i32(), unsafe {
+            libc::getppid()
+        });
+    }
+
+    #[test]
+    fn execlp_walks_the_null_terminated_argument_list_and_refuses_to_replace_the_image() {
+        // cite: bionic exec.cpp#execlp, __execl, execvpe
+        let name = CString::new("/system/bin/sh").unwrap();
+        let arguments: Vec<CString> = ["sh", "-c", "true"]
+            .iter()
+            .map(|text| CString::new(*text).unwrap())
+            .collect();
+        let mut call = shim("execlp").ptr(name.as_ptr() as usize);
+        for argument in &arguments {
+            call = call.ptr(argument.as_ptr() as usize);
+        }
+        assert_eq!(outcome(call.ptr(0)), (-1, 1));
+
+        let empty = CString::new("").unwrap();
+        assert_eq!(
+            outcome(shim("execlp").ptr(0).ptr(0).ptr(0)),
+            (-1, 2),
+            "a null name is ENOENT"
+        );
+        assert_eq!(
+            outcome(shim("execlp").ptr(empty.as_ptr() as usize).ptr(0).ptr(0)),
+            (-1, 2),
+            "an empty name is ENOENT"
+        );
+    }
+
+    #[test]
+    fn ptrace_consumes_the_peek_argument_shape_and_reports_that_no_process_is_traced() {
+        // cite: bionic ptrace.cpp#ptrace
+        let pid = unsafe { libc::getpid() };
+        assert_eq!(
+            outcome(shim("ptrace").i32(PTRACE_PEEKTEXT).i32(pid).ptr(0x1000)),
+            (-1, 1)
+        );
+        assert_eq!(
+            outcome(
+                shim("ptrace")
+                    .i32(PTRACE_PEEKDATA)
+                    .i32(pid)
+                    .ptr(0x1000)
+                    .ptr(0)
+            ),
+            (-1, 1)
+        );
+        assert_eq!(
+            outcome(shim("ptrace").i32(0).i32(0).ptr(0).ptr(0)),
+            (-1, 1),
+            "PTRACE_TRACEME cannot be served either"
+        );
     }
 
     #[test]

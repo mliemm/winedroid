@@ -832,6 +832,28 @@ impl DexProgram {
             return Some(DexExecutionResult::Int(value));
         }
 
+        // cite: frameworks-base Color.java#parseColor
+        if method.matches_builtin_signature(
+            "Landroid/graphics/Color;",
+            "parseColor",
+            "(Ljava/lang/String;)I",
+        ) {
+            let invocation = invocation?;
+            let [color_string] = invocation.arguments.as_slice() else {
+                return None;
+            };
+            if matches!(color_string, DexValue::Null | DexValue::Int(0)) {
+                return Some(self.null_pointer_exception_result());
+            }
+            let text = self.string_text(color_string)?;
+            let color = match android_color_parse_color(&text) {
+                Ok(color) => color,
+                Err(error) => return self.android_color_parse_error_result(error),
+            };
+
+            return Some(DexExecutionResult::Int(color));
+        }
+
         if method.class_descriptor == "Landroid/graphics/ColorSpace;"
             && method.name == "get"
             && method.proto.descriptor()
@@ -4253,6 +4275,152 @@ fn android_color_argb(invocation: &DexInvocation) -> Option<i32> {
     Some(color)
 }
 
+enum AndroidColorParseError {
+    UnknownColor,
+    NumberFormat(String),
+    IndexOutOfBounds(i32),
+    UnmodeledUnicodeDigit,
+}
+
+// cite: frameworks-base Color.java#parseColor
+// cite: libcore String.java#toLowerCase
+// cite: libcore StringLatin1.java#charAt
+fn android_color_parse_color(text: &str) -> std::result::Result<i32, AndroidColorParseError> {
+    let length = text.encode_utf16().count();
+    let Some(first) = text.chars().next() else {
+        return Err(AndroidColorParseError::IndexOutOfBounds(0));
+    };
+    if first == '#' {
+        let color = android_long_parse_long_radix16(&text[1..])?;
+        if length == 7 {
+            return Ok((color | 0x0000_0000_ff00_0000) as i32);
+        }
+        if length != 9 {
+            return Err(AndroidColorParseError::UnknownColor);
+        }
+        return Ok(color as i32);
+    }
+
+    match android_color_name(&text.to_lowercase()) {
+        Some(color) => Ok(color),
+        None => Err(AndroidColorParseError::UnknownColor),
+    }
+}
+
+// cite: libcore Long.java#parseLong
+// cite: libcore Character.java#digit
+fn android_long_parse_long_radix16(text: &str) -> std::result::Result<i64, AndroidColorParseError> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let Some(&first) = units.first() else {
+        return Err(android_number_format_error(text));
+    };
+    let mut negative = false;
+    let mut limit = -i64::MAX;
+    let mut index = 0;
+    if first < u16::from(b'0') {
+        if first == u16::from(b'-') {
+            negative = true;
+            limit = i64::MIN;
+        } else if first != u16::from(b'+') {
+            return Err(android_number_format_error(text));
+        }
+        if units.len() == 1 {
+            return Err(android_number_format_error(text));
+        }
+        index += 1;
+    }
+
+    let multmin = limit / 16;
+    let mut result = 0i64;
+    for &unit in &units[index..] {
+        let digit = android_character_digit_radix16(unit)?;
+        if digit < 0 || result < multmin {
+            return Err(android_number_format_error(text));
+        }
+        result *= 16;
+        if result < limit + digit {
+            return Err(android_number_format_error(text));
+        }
+        result -= digit;
+    }
+
+    Ok(if negative { result } else { -result })
+}
+
+// cite: libcore Character.java#digit
+fn android_character_digit_radix16(unit: u16) -> std::result::Result<i64, AndroidColorParseError> {
+    let Some(character) = char::from_u32(u32::from(unit)) else {
+        return Ok(-1);
+    };
+    if let Some(digit) = character.to_digit(16) {
+        return Ok(i64::from(digit));
+    }
+    if character.is_numeric() {
+        return Err(AndroidColorParseError::UnmodeledUnicodeDigit);
+    }
+
+    Ok(-1)
+}
+
+// cite: libcore NumberFormatException.java#forInputString
+fn android_number_format_error(text: &str) -> AndroidColorParseError {
+    AndroidColorParseError::NumberFormat(format!("For input string: \"{text}\" under radix 16"))
+}
+
+// cite: frameworks-base Color.java#sColorNameMap, BLACK, DKGRAY, GRAY, LTGRAY, WHITE, RED, GREEN, BLUE, YELLOW, CYAN, MAGENTA
+fn android_color_name(name: &str) -> Option<i32> {
+    Some(match name {
+        "black" => 0xff00_0000u32 as i32,
+        "darkgray" | "darkgrey" => 0xff44_4444u32 as i32,
+        "gray" | "grey" => 0xff88_8888u32 as i32,
+        "lightgray" | "lightgrey" => 0xffcc_ccccu32 as i32,
+        "white" => 0xffff_ffffu32 as i32,
+        "red" => 0xffff_0000u32 as i32,
+        "green" | "lime" => 0xff00_ff00u32 as i32,
+        "blue" => 0xff00_00ffu32 as i32,
+        "yellow" => 0xffff_ff00u32 as i32,
+        "cyan" | "aqua" => 0xff00_ffffu32 as i32,
+        "magenta" | "fuchsia" => 0xffff_00ffu32 as i32,
+        "maroon" => 0xff80_0000u32 as i32,
+        "navy" => 0xff00_0080u32 as i32,
+        "olive" => 0xff80_8000u32 as i32,
+        "purple" => 0xff80_0080u32 as i32,
+        "silver" => 0xffc0_c0c0u32 as i32,
+        "teal" => 0xff00_8080u32 as i32,
+        _ => return None,
+    })
+}
+
+impl DexProgram {
+    // cite: frameworks-base Color.java#parseColor
+    fn android_color_parse_error_result(
+        &self,
+        error: AndroidColorParseError,
+    ) -> Option<DexExecutionResult> {
+        let (class_descriptor, detail_message) = match error {
+            AndroidColorParseError::UnknownColor => (
+                "Ljava/lang/IllegalArgumentException;",
+                "Unknown color".to_owned(),
+            ),
+            AndroidColorParseError::NumberFormat(message) => {
+                ("Ljava/lang/NumberFormatException;", message)
+            }
+            AndroidColorParseError::IndexOutOfBounds(index) => (
+                "Ljava/lang/StringIndexOutOfBoundsException;",
+                index.to_string(),
+            ),
+            AndroidColorParseError::UnmodeledUnicodeDigit => return None,
+        };
+
+        Some(DexExecutionResult::Throw(
+            self.allocate_generated_exception(DexGeneratedException {
+                class_descriptor: class_descriptor.to_owned(),
+                detail_message: Some(detail_message),
+            }),
+        ))
+    }
+}
+
 fn android_color_space_get(invocation: &DexInvocation) -> Option<DexValue> {
     if invocation.arguments.len() != 1 {
         return None;
@@ -4593,5 +4761,251 @@ fn file_observer_field(type_descriptor: &str, name: &str) -> DexFieldId {
         class_descriptor: "Landroid/os/FileObserver;".to_owned(),
         type_descriptor: type_descriptor.to_owned(),
         name: name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(value: &str) -> DexValue {
+        DexValue::String(std::rc::Rc::from(value))
+    }
+
+    fn parse_color_method() -> DexMethodId {
+        DexMethodId {
+            class_descriptor: "Landroid/graphics/Color;".to_owned(),
+            name: "parseColor".to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: "IL".to_owned(),
+                return_type: "I".to_owned(),
+                parameters: vec!["Ljava/lang/String;".to_owned()],
+            },
+        }
+    }
+
+    fn parse_color(program: &DexProgram, argument: DexValue) -> Option<DexExecutionResult> {
+        let invocation = DexInvocation {
+            kind: crate::dex_interpreter::DexInvokeKind::Static,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: vec![argument].into_iter().collect(),
+        };
+
+        program.invoke_builtin_method(&parse_color_method(), Some(&invocation))
+    }
+
+    fn assert_thrown(
+        program: &DexProgram,
+        result: Option<DexExecutionResult>,
+        class_descriptor: &str,
+    ) {
+        let Some(DexExecutionResult::Throw(exception)) = result else {
+            panic!("expected a thrown {class_descriptor}, got {result:?}");
+        };
+        assert!(
+            program.value_matches_type(&exception, class_descriptor),
+            "expected {class_descriptor}, got {exception:?}"
+        );
+    }
+
+    // cite: frameworks-base Color.java#parseColor
+    // cite: cts ColorTest.java#testParseColor
+    #[test]
+    fn frameworks_color_parse_color_reads_six_hex_digits_as_opaque_rgb() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_eq!(
+            parse_color(&program, text("#ff0000")),
+            Some(DexExecutionResult::Int(0xffff_0000u32 as i32))
+        );
+        assert_eq!(
+            parse_color(&program, text("#00ff00")),
+            Some(DexExecutionResult::Int(0xff00_ff00u32 as i32))
+        );
+        assert_eq!(
+            parse_color(&program, text("#123456")),
+            Some(DexExecutionResult::Int(0xff12_3456u32 as i32))
+        );
+    }
+
+    // cite: frameworks-base Color.java#parseColor
+    // cite: cts ColorTest.java#testParseColor
+    #[test]
+    fn frameworks_color_parse_color_reads_eight_hex_digits_as_argb() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_eq!(
+            parse_color(&program, text("#ffff0000")),
+            Some(DexExecutionResult::Int(0xffff_0000u32 as i32))
+        );
+        assert_eq!(
+            parse_color(&program, text("#80123456")),
+            Some(DexExecutionResult::Int(0x8012_3456u32 as i32))
+        );
+        assert_eq!(
+            parse_color(&program, text("#00000000")),
+            Some(DexExecutionResult::Int(0))
+        );
+    }
+
+    // cite: frameworks-base Color.java#parseColor
+    // cite: cts ColorTest.java#testParseColorStringOfInvalidLength
+    #[test]
+    fn frameworks_color_parse_color_refuses_three_hex_digits() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_thrown(
+            &program,
+            parse_color(&program, text("#f00")),
+            "Ljava/lang/IllegalArgumentException;",
+        );
+    }
+
+    // cite: frameworks-base Color.java#parseColor
+    // cite: cts ColorTest.java#testParseColorStringOfInvalidLength
+    #[test]
+    fn frameworks_color_parse_color_refuses_four_hex_digits() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_thrown(
+            &program,
+            parse_color(&program, text("#8f00")),
+            "Ljava/lang/IllegalArgumentException;",
+        );
+    }
+
+    // cite: frameworks-base Color.java#sColorNameMap, BLACK, DKGRAY, GRAY, LTGRAY, WHITE, RED, GREEN, BLUE, YELLOW, CYAN, MAGENTA
+    // cite: libcore String.java#toLowerCase
+    // cite: cts ColorTest.java#testParseColor
+    #[test]
+    fn frameworks_color_parse_color_reads_the_named_color_table() {
+        let program = DexProgram::new(Vec::new());
+
+        for (name, expected) in [
+            ("black", 0xff00_0000u32),
+            ("darkgray", 0xff44_4444),
+            ("gray", 0xff88_8888),
+            ("lightgray", 0xffcc_cccc),
+            ("white", 0xffff_ffff),
+            ("red", 0xffff_0000),
+            ("green", 0xff00_ff00),
+            ("blue", 0xff00_00ff),
+            ("yellow", 0xffff_ff00),
+            ("cyan", 0xff00_ffff),
+            ("magenta", 0xffff_00ff),
+            ("aqua", 0xff00_ffff),
+            ("fuchsia", 0xffff_00ff),
+            ("darkgrey", 0xff44_4444),
+            ("grey", 0xff88_8888),
+            ("lightgrey", 0xffcc_cccc),
+            ("lime", 0xff00_ff00),
+            ("maroon", 0xff80_0000),
+            ("navy", 0xff00_0080),
+            ("olive", 0xff80_8000),
+            ("purple", 0xff80_0080),
+            ("silver", 0xffc0_c0c0),
+            ("teal", 0xff00_8080),
+        ] {
+            assert_eq!(
+                parse_color(&program, text(name)),
+                Some(DexExecutionResult::Int(expected as i32)),
+                "{name}"
+            );
+        }
+
+        assert_eq!(
+            parse_color(&program, text("RED")),
+            Some(DexExecutionResult::Int(0xffff_0000u32 as i32))
+        );
+        assert_eq!(
+            parse_color(&program, text("LightGrey")),
+            Some(DexExecutionResult::Int(0xffcc_ccccu32 as i32))
+        );
+    }
+
+    // cite: frameworks-base Color.java#parseColor, sColorNameMap
+    // cite: cts ColorTest.java#testParseColorUnsupportedFormat
+    #[test]
+    fn frameworks_color_parse_color_refuses_an_unknown_name() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_thrown(
+            &program,
+            parse_color(&program, text("hello")),
+            "Ljava/lang/IllegalArgumentException;",
+        );
+        assert_thrown(
+            &program,
+            parse_color(&program, text("transparent")),
+            "Ljava/lang/IllegalArgumentException;",
+        );
+    }
+
+    // cite: frameworks-base Color.java#parseColor
+    // cite: libcore Long.java#parseLong
+    #[test]
+    fn frameworks_color_parse_color_reads_a_signed_hex_literal() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_eq!(
+            parse_color(&program, text("#-FFFFF")),
+            Some(DexExecutionResult::Int(0xfff0_0001u32 as i32))
+        );
+    }
+
+    // cite: frameworks-base Color.java#parseColor
+    // cite: libcore Long.java#parseLong
+    // cite: cts ColorTest.java#testParseColorStringOfInvalidLength
+    #[test]
+    fn frameworks_color_parse_color_refuses_malformed_hex_digits() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_thrown(
+            &program,
+            parse_color(&program, text("#ff00ff0")),
+            "Ljava/lang/IllegalArgumentException;",
+        );
+        assert_thrown(
+            &program,
+            parse_color(&program, text("#123456789")),
+            "Ljava/lang/IllegalArgumentException;",
+        );
+        assert_thrown(
+            &program,
+            parse_color(&program, text("#gggggg")),
+            "Ljava/lang/NumberFormatException;",
+        );
+        assert_thrown(
+            &program,
+            parse_color(&program, text("#")),
+            "Ljava/lang/NumberFormatException;",
+        );
+    }
+
+    // cite: frameworks-base Color.java#parseColor
+    // cite: libcore StringLatin1.java#charAt
+    #[test]
+    fn frameworks_color_parse_color_refuses_a_null_string() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_thrown(
+            &program,
+            parse_color(&program, DexValue::Null),
+            "Ljava/lang/NullPointerException;",
+        );
+    }
+
+    // cite: libcore StringLatin1.java#charAt
+    #[test]
+    fn frameworks_color_parse_color_refuses_an_empty_string() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_thrown(
+            &program,
+            parse_color(&program, text("")),
+            "Ljava/lang/StringIndexOutOfBoundsException;",
+        );
     }
 }

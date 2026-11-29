@@ -99,6 +99,35 @@ fn address_is_mapped(address: u64) -> bool {
     status == 0 && at <= address
 }
 
+const VM_PROT_WRITE: i32 = 2;
+
+fn writable_region(address: u64) -> Option<(u64, u64)> {
+    let mut at = address;
+    let (mut size, mut info, mut count, mut object) = (0u64, [0i32; 9], 9u32, 0u32);
+    let status = unsafe {
+        mach_vm_region(
+            super::mach_task::current(),
+            &mut at,
+            &mut size,
+            9,
+            info.as_mut_ptr(),
+            &mut count,
+            &mut object,
+        )
+    };
+    if status != 0 || at > address || info[0] & VM_PROT_WRITE == 0 {
+        return None;
+    }
+    Some((at, at + size))
+}
+
+pub fn frame_is_writable(base: usize) -> bool {
+    let Some((start, end)) = writable_region(base as u64) else {
+        return false;
+    };
+    (base as u64) >= start && (base + FRAME_BYTES) as u64 <= end
+}
+
 fn map_darwin_code(code: i32) -> i32 {
     match code {
         0x10001 => SI_USER,
@@ -405,5 +434,14 @@ mod tests {
 
         assert!((0..512).all(|byte| read_value::<u8>(target + DARWIN_VECTORS + byte) == 0xEE));
         assert_eq!(read_value::<u32>(target + DARWIN_FPSR), 0xEEEE_EEEE);
+    }
+
+    #[test]
+    fn mach_vm_region_reports_a_writable_frame_and_rejects_an_unmapped_one() {
+        let frame = vec![0u8; FRAME_BYTES];
+        let base = frame.as_ptr() as usize;
+
+        assert!(frame_is_writable(base));
+        assert!(!frame_is_writable(1));
     }
 }

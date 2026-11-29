@@ -4168,3 +4168,487 @@ fn builtin_list_add_all_at_index_inserts_values() {
         Some(DexExecutionResult::Value(DexValue::Int(2)))
     );
 }
+
+fn deque_interface_call(
+    program: &DexProgram,
+    receiver: &DexValue,
+    name: &str,
+    return_type: &str,
+    parameters: &[&str],
+    arguments: Vec<DexValue>,
+) -> Option<DexExecutionResult> {
+    let mut values = vec![receiver.clone()];
+    values.extend(arguments);
+    program.invoke_builtin_method(
+        &builtin_method("Ljava/util/Deque;", name, return_type, parameters),
+        Some(&DexInvocation {
+            kind: crate::dex_interpreter::DexInvokeKind::Interface,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: values.into_iter().collect(),
+        }),
+    )
+}
+
+// cite: libcore Deque.java#addLast
+// cite: libcore ArrayDeque.java#addLast
+#[test]
+fn libcore_deque_interface_add_last_dispatches_to_the_array_deque_receiver() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+    let value = DexValue::String(std::rc::Rc::from("tail"));
+
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "addLast",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![value.clone()],
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        program
+            .runtime
+            .borrow()
+            .list_entries
+            .get(&map_identity_key(&deque))
+            .cloned(),
+        Some(vec![value])
+    );
+}
+
+// cite: libcore Deque.java#size
+// cite: libcore ArrayDeque.java#size, isEmpty
+#[test]
+fn libcore_deque_interface_size_and_is_empty_read_the_array_deque_receiver() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+
+    assert_eq!(
+        deque_interface_call(&program, &deque, "size", "I", &[], vec![]),
+        Some(DexExecutionResult::Int(0))
+    );
+    assert_eq!(
+        deque_interface_call(&program, &deque, "isEmpty", "Z", &[], vec![]),
+        Some(DexExecutionResult::Int(1))
+    );
+    for value in ["a", "b"] {
+        deque_interface_call(
+            &program,
+            &deque,
+            "addLast",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![DexValue::String(std::rc::Rc::from(value))],
+        );
+    }
+    assert_eq!(
+        deque_interface_call(&program, &deque, "size", "I", &[], vec![]),
+        Some(DexExecutionResult::Int(2))
+    );
+    assert_eq!(
+        deque_interface_call(&program, &deque, "isEmpty", "Z", &[], vec![]),
+        Some(DexExecutionResult::Int(0))
+    );
+}
+
+// cite: libcore Deque.java#addFirst, offerLast, peekFirst, peekLast
+// cite: libcore ArrayDeque.java#addFirst, offerLast, peekFirst, peekLast
+#[test]
+fn libcore_deque_interface_add_first_and_offer_last_keep_both_ends() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+    let string = |value: &str| DexValue::String(std::rc::Rc::from(value));
+
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "addFirst",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![string("head")],
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "offerLast",
+            "Z",
+            &["Ljava/lang/Object;"],
+            vec![string("tail")],
+        ),
+        Some(DexExecutionResult::Int(1))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "peekFirst",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("head")))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "peekLast",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("tail")))
+    );
+}
+
+// cite: libcore Deque.java#poll, pollFirst, pollLast
+// cite: libcore ArrayDeque.java#poll, pollFirst, pollLast
+#[test]
+fn libcore_deque_interface_poll_and_poll_last_drain_both_ends() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+    let string = |value: &str| DexValue::String(std::rc::Rc::from(value));
+
+    for value in ["a", "b"] {
+        deque_interface_call(
+            &program,
+            &deque,
+            "addLast",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![string(value)],
+        );
+    }
+    assert_eq!(
+        deque_interface_call(&program, &deque, "poll", "Ljava/lang/Object;", &[], vec![]),
+        Some(DexExecutionResult::Value(string("a")))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "pollLast",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("b")))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "pollFirst",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(DexValue::Null))
+    );
+}
+
+// cite: libcore Deque.java#push, pop
+// cite: libcore ArrayDeque.java#push, pop
+#[test]
+fn libcore_deque_interface_push_and_pop_are_stack_operations() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+    let string = |value: &str| DexValue::String(std::rc::Rc::from(value));
+
+    for value in ["a", "b"] {
+        assert_eq!(
+            deque_interface_call(
+                &program,
+                &deque,
+                "push",
+                "V",
+                &["Ljava/lang/Object;"],
+                vec![string(value)],
+            ),
+            Some(DexExecutionResult::Void)
+        );
+    }
+    assert_eq!(
+        deque_interface_call(&program, &deque, "pop", "Ljava/lang/Object;", &[], vec![]),
+        Some(DexExecutionResult::Value(string("b")))
+    );
+    assert_eq!(
+        deque_interface_call(&program, &deque, "pop", "Ljava/lang/Object;", &[], vec![]),
+        Some(DexExecutionResult::Value(string("a")))
+    );
+}
+
+// cite: libcore Deque.java#removeFirst, removeLast
+// cite: libcore ArrayDeque.java#removeFirst, removeLast
+#[test]
+fn libcore_deque_interface_remove_first_and_remove_last_throw_when_empty() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+    let string = |value: &str| DexValue::String(std::rc::Rc::from(value));
+
+    for name in ["removeFirst", "removeLast"] {
+        let Some(DexExecutionResult::Throw(error)) =
+            deque_interface_call(&program, &deque, name, "Ljava/lang/Object;", &[], vec![])
+        else {
+            panic!("{name} on an empty deque should throw");
+        };
+        assert!(program.value_matches_type(&error, "Ljava/util/NoSuchElementException;"));
+    }
+    for value in ["a", "b"] {
+        deque_interface_call(
+            &program,
+            &deque,
+            "addLast",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![string(value)],
+        );
+    }
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "removeFirst",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("a")))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "removeLast",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("b")))
+    );
+}
+
+// cite: libcore Deque.java#getFirst, getLast
+// cite: libcore ArrayDeque.java#getFirst, getLast
+#[test]
+fn libcore_deque_interface_get_first_and_get_last_throw_when_empty() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+    let string = |value: &str| DexValue::String(std::rc::Rc::from(value));
+
+    for name in ["getFirst", "getLast"] {
+        let Some(DexExecutionResult::Throw(error)) =
+            deque_interface_call(&program, &deque, name, "Ljava/lang/Object;", &[], vec![])
+        else {
+            panic!("{name} on an empty deque should throw");
+        };
+        assert!(program.value_matches_type(&error, "Ljava/util/NoSuchElementException;"));
+    }
+    for value in ["a", "b"] {
+        deque_interface_call(
+            &program,
+            &deque,
+            "addLast",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![string(value)],
+        );
+    }
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "getFirst",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("a")))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "getLast",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("b")))
+    );
+}
+
+// cite: libcore Deque.java#offer, offerFirst
+// cite: libcore ArrayDeque.java#offer, offerFirst
+#[test]
+fn libcore_deque_interface_offer_and_offer_first_return_true() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+    let string = |value: &str| DexValue::String(std::rc::Rc::from(value));
+
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "offer",
+            "Z",
+            &["Ljava/lang/Object;"],
+            vec![string("tail")],
+        ),
+        Some(DexExecutionResult::Int(1))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "offerFirst",
+            "Z",
+            &["Ljava/lang/Object;"],
+            vec![string("head")],
+        ),
+        Some(DexExecutionResult::Int(1))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "peekFirst",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("head")))
+    );
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &deque,
+            "peekLast",
+            "Ljava/lang/Object;",
+            &[],
+            vec![]
+        ),
+        Some(DexExecutionResult::Value(string("tail")))
+    );
+}
+
+// cite: libcore Collection.java#clear
+// cite: libcore ArrayDeque.java#clear
+#[test]
+fn libcore_deque_interface_clear_empties_the_array_deque_receiver() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+
+    for value in ["a", "b"] {
+        deque_interface_call(
+            &program,
+            &deque,
+            "addLast",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![DexValue::String(std::rc::Rc::from(value))],
+        );
+    }
+    assert_eq!(
+        deque_interface_call(&program, &deque, "clear", "V", &[], vec![]),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        deque_interface_call(&program, &deque, "size", "I", &[], vec![]),
+        Some(DexExecutionResult::Int(0))
+    );
+}
+
+// cite: libcore Collection.java#iterator
+// cite: libcore ArrayDeque.java#iterator, DeqIterator
+#[test]
+fn libcore_deque_interface_iterator_walks_from_head_to_tail() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+    let string = |value: &str| DexValue::String(std::rc::Rc::from(value));
+
+    for value in ["a", "b", "c"] {
+        deque_interface_call(
+            &program,
+            &deque,
+            "addLast",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![string(value)],
+        );
+    }
+    let Some(DexExecutionResult::Value(iterator)) = deque_interface_call(
+        &program,
+        &deque,
+        "iterator",
+        "Ljava/util/Iterator;",
+        &[],
+        vec![],
+    ) else {
+        panic!("iterator should return an iterator");
+    };
+    let next = builtin_method("Ljava/util/Iterator;", "next", "Ljava/lang/Object;", &[]);
+    let seen: Vec<_> = (0..3)
+        .map(|_| {
+            program.invoke_builtin_method(&next, Some(&test_invocation(vec![iterator.clone()])))
+        })
+        .collect();
+
+    assert_eq!(
+        seen,
+        ["a", "b", "c"].map(|value| Some(DexExecutionResult::Value(string(value))))
+    );
+}
+
+// cite: libcore Deque.java#addLast
+// cite: libcore LinkedList.java#linkLast
+#[test]
+fn libcore_deque_interface_add_last_permits_null_for_a_linked_list_receiver() {
+    let program = DexProgram::new(Vec::new());
+    let list = program.allocate_object("Ljava/util/LinkedList;".to_owned());
+
+    assert_eq!(
+        deque_interface_call(
+            &program,
+            &list,
+            "addLast",
+            "V",
+            &["Ljava/lang/Object;"],
+            vec![DexValue::Null],
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        deque_interface_call(&program, &list, "size", "I", &[], vec![]),
+        Some(DexExecutionResult::Int(1))
+    );
+}
+
+// cite: libcore Deque.java#addLast
+// cite: libcore ArrayDeque.java#addLast
+#[test]
+fn libcore_deque_interface_add_last_rejects_null_for_an_array_deque_receiver() {
+    let program = DexProgram::new(Vec::new());
+    let deque = program.allocate_object("Ljava/util/ArrayDeque;".to_owned());
+
+    let Some(DexExecutionResult::Throw(error)) = deque_interface_call(
+        &program,
+        &deque,
+        "addLast",
+        "V",
+        &["Ljava/lang/Object;"],
+        vec![DexValue::Null],
+    ) else {
+        panic!("addLast(null) on an ArrayDeque should throw");
+    };
+    assert!(program.value_matches_type(&error, "Ljava/lang/NullPointerException;"));
+}

@@ -389,6 +389,17 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
+        // cite: libcore AbstractExecutorService.java#submit, newTaskFor
+        if method.matches_builtin_signature(
+            "Ljava/util/concurrent/AbstractExecutorService;",
+            "submit",
+            "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;",
+        ) {
+            let invocation = invocation?;
+
+            return self.abstract_executor_service_submit_callable(invocation);
+        }
+
         if method.class_descriptor == "Ljava/util/concurrent/locks/ReentrantLock;"
             && method.name == "<init>"
             && matches!(method.proto.descriptor().as_str(), "()V" | "(Z)V")
@@ -853,6 +864,120 @@ impl DexProgram {
             let value = self.atomic_integer_compare_and_set(invocation)?;
 
             return Some(DexExecutionResult::Int(value));
+        }
+
+        // cite: libcore AtomicIntegerArray.java#AtomicIntegerArray
+        if method.matches_builtin_signature(
+            "Ljava/util/concurrent/atomic/AtomicIntegerArray;",
+            "<init>",
+            "(I)V",
+        ) {
+            let invocation = invocation?;
+            let [array, DexValue::Int(length)] = invocation.arguments.as_slice() else {
+                return None;
+            };
+            if !dex_value_is_object_like(array) {
+                return None;
+            }
+            if *length < 0 {
+                return Some(DexExecutionResult::Throw(self.allocate_object(
+                    "Ljava/lang/NegativeArraySizeException;".to_owned(),
+                )));
+            }
+            self.initialize_atomic_integer_array(array, *length)?;
+
+            return Some(DexExecutionResult::Void);
+        }
+
+        // cite: libcore AtomicIntegerArray.java#length, get, set, lazySet, getAndSet, compareAndSet, getAndIncrement, getAndDecrement, getAndAdd, incrementAndGet, decrementAndGet, addAndGet
+        if method.class_descriptor == "Ljava/util/concurrent/atomic/AtomicIntegerArray;"
+            && !self.guest_overrides(method, invocation)
+        {
+            let invocation = invocation?;
+            let array = invocation.arguments.first()?;
+            let int_at = |position: usize| match invocation.arguments.get(position) {
+                Some(DexValue::Int(value)) => Some(*value),
+                _ => None,
+            };
+            let result = match (method.name.as_str(), method.proto.descriptor().as_str()) {
+                ("length", "()I") => Some(DexExecutionResult::Int(
+                    self.atomic_integer_array_length(array)?,
+                )),
+                ("get", "(I)I") => Some(DexExecutionResult::Int(
+                    self.atomic_integer_array_get(array, int_at(1)?)?,
+                )),
+                ("set" | "lazySet", "(II)V") => {
+                    self.atomic_integer_array_set(array, int_at(1)?, int_at(2)?)?;
+                    Some(DexExecutionResult::Void)
+                }
+                ("getAndSet", "(II)I") => {
+                    let next = int_at(2)?;
+                    Some(DexExecutionResult::Int(self.atomic_integer_array_update(
+                        array,
+                        int_at(1)?,
+                        |current| (next, current),
+                    )?))
+                }
+                ("compareAndSet", "(III)Z") => {
+                    let (index, expected, next) = (int_at(1)?, int_at(2)?, int_at(3)?);
+                    Some(DexExecutionResult::Int(self.atomic_integer_array_update(
+                        array,
+                        index,
+                        |current| {
+                            if current == expected {
+                                (next, 1)
+                            } else {
+                                (current, 0)
+                            }
+                        },
+                    )?))
+                }
+                ("getAndIncrement", "(I)I") => Some(DexExecutionResult::Int(
+                    self.atomic_integer_array_update(array, int_at(1)?, |current| {
+                        (current.wrapping_add(1), current)
+                    })?,
+                )),
+                ("getAndDecrement", "(I)I") => Some(DexExecutionResult::Int(
+                    self.atomic_integer_array_update(array, int_at(1)?, |current| {
+                        (current.wrapping_sub(1), current)
+                    })?,
+                )),
+                ("getAndAdd", "(II)I") => {
+                    let delta = int_at(2)?;
+                    Some(DexExecutionResult::Int(self.atomic_integer_array_update(
+                        array,
+                        int_at(1)?,
+                        |current| (current.wrapping_add(delta), current),
+                    )?))
+                }
+                ("incrementAndGet", "(I)I") => Some(DexExecutionResult::Int(
+                    self.atomic_integer_array_update(array, int_at(1)?, |current| {
+                        let next = current.wrapping_add(1);
+                        (next, next)
+                    })?,
+                )),
+                ("decrementAndGet", "(I)I") => Some(DexExecutionResult::Int(
+                    self.atomic_integer_array_update(array, int_at(1)?, |current| {
+                        let next = current.wrapping_sub(1);
+                        (next, next)
+                    })?,
+                )),
+                ("addAndGet", "(II)I") => {
+                    let delta = int_at(2)?;
+                    Some(DexExecutionResult::Int(self.atomic_integer_array_update(
+                        array,
+                        int_at(1)?,
+                        |current| {
+                            let next = current.wrapping_add(delta);
+                            (next, next)
+                        },
+                    )?))
+                }
+                _ => None,
+            };
+            if result.is_some() {
+                return result;
+            }
         }
 
         if method.class_descriptor == "Ljava/util/concurrent/Semaphore;"
@@ -1837,6 +1962,94 @@ impl DexProgram {
     }
 }
 
+impl DexProgram {
+    // cite: libcore AbstractExecutorService.java#submit, newTaskFor
+    // cite: libcore FutureTask.java#FutureTask
+    fn abstract_executor_service_submit_callable(
+        &self,
+        invocation: &DexInvocation,
+    ) -> Option<DexExecutionResult> {
+        let [executor, callable] = invocation.arguments.as_slice() else {
+            return None;
+        };
+        if !dex_value_is_object_like(executor) {
+            return None;
+        }
+        if is_android_null_value(callable) {
+            return Some(DexExecutionResult::Throw(
+                self.allocate_object("Ljava/lang/NullPointerException;".to_owned()),
+            ));
+        }
+        if !dex_value_is_object_like(callable) {
+            return None;
+        }
+        let task = self.allocate_object("Ljava/util/concurrent/FutureTask;".to_owned());
+        if !self.write_stored_instance_field(&task, &future_task_callable_field(), callable.clone())
+        {
+            return None;
+        }
+        let execute = DexInvocation {
+            arguments: smallvec::smallvec![executor.clone(), task.clone()],
+            ..invocation.clone()
+        };
+        self.executor_execute(&execute)?;
+
+        Some(DexExecutionResult::Value(task))
+    }
+}
+
+impl DexProgram {
+    // cite: libcore AtomicIntegerArray.java#AtomicIntegerArray
+    fn initialize_atomic_integer_array(&self, array: &DexValue, length: i32) -> Option<()> {
+        let length = usize::try_from(length).ok()?;
+
+        self.runtime
+            .borrow_mut()
+            .array_entries
+            .insert(map_identity_key(array), vec![DexValue::Int(0); length]);
+
+        Some(())
+    }
+
+    // cite: libcore AtomicIntegerArray.java#length
+    fn atomic_integer_array_length(&self, array: &DexValue) -> Option<i32> {
+        self.array_length(array)
+    }
+
+    // cite: libcore AtomicIntegerArray.java#get
+    fn atomic_integer_array_get(&self, array: &DexValue, index: i32) -> Option<i32> {
+        match self.read_array_value(array, index)? {
+            DexValue::Int(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    // cite: libcore AtomicIntegerArray.java#set, lazySet
+    fn atomic_integer_array_set(&self, array: &DexValue, index: i32, value: i32) -> Option<()> {
+        self.write_array_value(array, index, DexValue::Int(value))
+    }
+
+    // cite: libcore AtomicIntegerArray.java#getAndSet, compareAndSet, getAndIncrement, getAndDecrement, getAndAdd, incrementAndGet, decrementAndGet, addAndGet
+    fn atomic_integer_array_update(
+        &self,
+        array: &DexValue,
+        index: i32,
+        update: impl FnOnce(i32) -> (i32, i32),
+    ) -> Option<i32> {
+        let index = usize::try_from(index).ok()?;
+        let array_key = map_identity_key(array);
+        let mut runtime = self.runtime.borrow_mut();
+        let slot = runtime.array_entries.get_mut(&array_key)?.get_mut(index)?;
+        let DexValue::Int(current) = *slot else {
+            return None;
+        };
+        let (next, result) = update(current);
+        *slot = DexValue::Int(next);
+
+        Some(result)
+    }
+}
+
 fn condition_lock_field() -> DexFieldId {
     DexFieldId {
         class_descriptor: "Ljava/util/concurrent/locks/ReentrantLock$ConditionObject;".to_owned(),
@@ -1850,5 +2063,404 @@ fn read_write_lock_owner_field() -> DexFieldId {
         class_descriptor: "Ljava/util/concurrent/locks/Lock;".to_owned(),
         type_descriptor: "Ljava/util/concurrent/locks/ReentrantReadWriteLock;".to_owned(),
         name: "sync".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dex_interpreter::DexInvokeKind;
+
+    fn invocation(arguments: Vec<DexValue>) -> DexInvocation {
+        DexInvocation {
+            kind: DexInvokeKind::Virtual,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: arguments.into_iter().collect(),
+        }
+    }
+
+    fn atomic_integer_array_method(
+        name: &str,
+        return_type: &str,
+        parameters: &[&str],
+    ) -> DexMethodId {
+        DexMethodId {
+            class_descriptor: "Ljava/util/concurrent/atomic/AtomicIntegerArray;".to_owned(),
+            name: name.to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: String::new(),
+                return_type: return_type.to_owned(),
+                parameters: parameters
+                    .iter()
+                    .map(|parameter| (*parameter).to_owned())
+                    .collect(),
+            },
+        }
+    }
+
+    fn construct_atomic_integer_array(program: &DexProgram, length: i32) -> DexValue {
+        let array =
+            program.allocate_object("Ljava/util/concurrent/atomic/AtomicIntegerArray;".to_owned());
+        assert_eq!(
+            program.invoke_builtin_method(
+                &atomic_integer_array_method("<init>", "V", &["I"]),
+                Some(&invocation(vec![array.clone(), DexValue::Int(length)]))
+            ),
+            Some(DexExecutionResult::Void)
+        );
+
+        array
+    }
+
+    fn call(
+        program: &DexProgram,
+        array: &DexValue,
+        name: &str,
+        return_type: &str,
+        parameters: &[&str],
+        arguments: Vec<DexValue>,
+    ) -> Option<DexExecutionResult> {
+        let mut all = vec![array.clone()];
+        all.extend(arguments);
+
+        program.invoke_builtin_method(
+            &atomic_integer_array_method(name, return_type, parameters),
+            Some(&invocation(all)),
+        )
+    }
+
+    fn int_call(
+        program: &DexProgram,
+        array: &DexValue,
+        name: &str,
+        parameters: &[&str],
+        arguments: Vec<DexValue>,
+    ) -> Option<DexExecutionResult> {
+        call(program, array, name, "I", parameters, arguments)
+    }
+
+    fn future_contract_static(
+        program: &DexProgram,
+        method: &str,
+        return_type: &str,
+    ) -> DexExecutionResult {
+        let method = DexMethodId {
+            class_descriptor: "Lwinedroid/tests/FutureContract;".to_owned(),
+            name: method.to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: String::new(),
+                return_type: return_type.to_owned(),
+                parameters: Vec::new(),
+            },
+        };
+        let resolved = program
+            .resolve_exact_method(&method)
+            .expect("FutureTask contract method should resolve")
+            .expect("FutureTask contract method should exist");
+
+        program
+            .execute_method(None, &resolved, None, 0)
+            .expect("FutureTask contract method should execute")
+    }
+
+    // cite: libcore AbstractExecutorService.java#submit, newTaskFor
+    // cite: libcore FutureTask.java#get, report
+    #[test]
+    fn libcore_abstract_executor_service_submit_callable_returns_a_future_whose_get_yields_the_callable_value(
+    ) {
+        let dex_file = crate::dex::parse_dex_file(
+            "future_task_contract.dex",
+            include_bytes!("../tests/fixtures/future_task_contract.dex").to_vec(),
+        )
+        .expect("FutureTask contract DEX should parse");
+        let program = DexProgram::new(vec![dex_file]);
+        let DexExecutionResult::Value(plain_task) = future_contract_static(
+            &program,
+            "plainTask",
+            "Lwinedroid/tests/FutureContract$Plain;",
+        ) else {
+            panic!("plainTask should return a task");
+        };
+        let callable = program
+            .read_stored_instance_field(&plain_task, &future_task_callable_field())
+            .expect("plainTask should carry its callable");
+        let executor =
+            program.allocate_object("Ljava/util/concurrent/ThreadPoolExecutor;".to_owned());
+        let submit = DexMethodId {
+            class_descriptor: "Ljava/util/concurrent/AbstractExecutorService;".to_owned(),
+            name: "submit".to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: String::new(),
+                return_type: "Ljava/util/concurrent/Future;".to_owned(),
+                parameters: vec!["Ljava/util/concurrent/Callable;".to_owned()],
+            },
+        };
+
+        let Some(DexExecutionResult::Value(task)) = program
+            .invoke_builtin_method(&submit, Some(&invocation(vec![executor, callable.clone()])))
+        else {
+            panic!("submit should return a future");
+        };
+        assert_eq!(
+            program.read_stored_instance_field(&task, &future_task_callable_field()),
+            Some(callable)
+        );
+        assert!(program
+            .runtime
+            .borrow()
+            .handler_posts
+            .iter()
+            .any(|post| post.runnable == task));
+        assert_eq!(
+            program.future_task_get(&invocation(vec![task]), 0).unwrap(),
+            DexExecutionResult::Value(DexValue::String("v".into()))
+        );
+        assert_eq!(
+            future_contract_static(&program, "log", "Ljava/lang/String;"),
+            DexExecutionResult::Value(DexValue::String("call;".into()))
+        );
+    }
+
+    // cite: libcore AbstractExecutorService.java#submit
+    #[test]
+    fn libcore_abstract_executor_service_submit_callable_rejects_a_null_callable() {
+        let program = DexProgram::new(Vec::new());
+        let executor =
+            program.allocate_object("Ljava/util/concurrent/ThreadPoolExecutor;".to_owned());
+        let submit = DexMethodId {
+            class_descriptor: "Ljava/util/concurrent/AbstractExecutorService;".to_owned(),
+            name: "submit".to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: String::new(),
+                return_type: "Ljava/util/concurrent/Future;".to_owned(),
+                parameters: vec!["Ljava/util/concurrent/Callable;".to_owned()],
+            },
+        };
+
+        for null in [DexValue::Null, DexValue::Int(0)] {
+            let result = program
+                .invoke_builtin_method(&submit, Some(&invocation(vec![executor.clone(), null])));
+            let Some(DexExecutionResult::Throw(exception)) = result else {
+                panic!("a null callable should throw");
+            };
+            assert_eq!(
+                value_class_descriptor(&exception),
+                Some("Ljava/lang/NullPointerException;")
+            );
+        }
+    }
+
+    // cite: libcore AtomicIntegerArray.java#AtomicIntegerArray
+    #[test]
+    fn libcore_atomic_integer_array_constructor_rejects_a_negative_length() {
+        let program = DexProgram::new(Vec::new());
+        let array =
+            program.allocate_object("Ljava/util/concurrent/atomic/AtomicIntegerArray;".to_owned());
+        let result = program.invoke_builtin_method(
+            &atomic_integer_array_method("<init>", "V", &["I"]),
+            Some(&invocation(vec![array.clone(), DexValue::Int(-1)])),
+        );
+        let Some(DexExecutionResult::Throw(exception)) = result else {
+            panic!("a negative length should throw");
+        };
+        assert_eq!(
+            value_class_descriptor(&exception),
+            Some("Ljava/lang/NegativeArraySizeException;")
+        );
+        assert_eq!(program.array_length(&array), None);
+    }
+
+    // cite: libcore AtomicIntegerArray.java#AtomicIntegerArray, length, get, set, lazySet
+    #[test]
+    fn libcore_atomic_integer_array_constructor_zero_fills_and_length_reports_the_size() {
+        let program = DexProgram::new(Vec::new());
+        let array = construct_atomic_integer_array(&program, 3);
+
+        assert_eq!(
+            int_call(&program, &array, "length", &[], vec![]),
+            Some(DexExecutionResult::Int(3))
+        );
+        assert_eq!(
+            int_call(&program, &array, "get", &["I"], vec![DexValue::Int(2)]),
+            Some(DexExecutionResult::Int(0))
+        );
+        assert_eq!(
+            call(
+                &program,
+                &array,
+                "set",
+                "V",
+                &["I", "I"],
+                vec![DexValue::Int(0), DexValue::Int(7)]
+            ),
+            Some(DexExecutionResult::Void)
+        );
+        assert_eq!(
+            call(
+                &program,
+                &array,
+                "lazySet",
+                "V",
+                &["I", "I"],
+                vec![DexValue::Int(1), DexValue::Int(9)]
+            ),
+            Some(DexExecutionResult::Void)
+        );
+        assert_eq!(
+            int_call(&program, &array, "get", &["I"], vec![DexValue::Int(0)]),
+            Some(DexExecutionResult::Int(7))
+        );
+        assert_eq!(
+            int_call(&program, &array, "get", &["I"], vec![DexValue::Int(1)]),
+            Some(DexExecutionResult::Int(9))
+        );
+    }
+
+    // cite: libcore AtomicIntegerArray.java#getAndSet
+    #[test]
+    fn libcore_atomic_integer_array_get_and_set_returns_the_previous_value() {
+        let program = DexProgram::new(Vec::new());
+        let array = construct_atomic_integer_array(&program, 1);
+
+        assert_eq!(
+            int_call(
+                &program,
+                &array,
+                "getAndSet",
+                &["I", "I"],
+                vec![DexValue::Int(0), DexValue::Int(5)]
+            ),
+            Some(DexExecutionResult::Int(0))
+        );
+        assert_eq!(
+            int_call(&program, &array, "get", &["I"], vec![DexValue::Int(0)]),
+            Some(DexExecutionResult::Int(5))
+        );
+        assert_eq!(
+            int_call(
+                &program,
+                &array,
+                "getAndSet",
+                &["I", "I"],
+                vec![DexValue::Int(0), DexValue::Int(6)]
+            ),
+            Some(DexExecutionResult::Int(5))
+        );
+    }
+
+    // cite: libcore AtomicIntegerArray.java#getAndIncrement, getAndDecrement, getAndAdd
+    #[test]
+    fn libcore_atomic_integer_array_get_and_add_returns_the_previous_value() {
+        let program = DexProgram::new(Vec::new());
+        let array = construct_atomic_integer_array(&program, 1);
+
+        assert_eq!(
+            int_call(
+                &program,
+                &array,
+                "getAndIncrement",
+                &["I"],
+                vec![DexValue::Int(0)]
+            ),
+            Some(DexExecutionResult::Int(0))
+        );
+        assert_eq!(
+            int_call(
+                &program,
+                &array,
+                "getAndDecrement",
+                &["I"],
+                vec![DexValue::Int(0)]
+            ),
+            Some(DexExecutionResult::Int(1))
+        );
+        assert_eq!(
+            int_call(
+                &program,
+                &array,
+                "getAndAdd",
+                &["I", "I"],
+                vec![DexValue::Int(0), DexValue::Int(7)]
+            ),
+            Some(DexExecutionResult::Int(0))
+        );
+        assert_eq!(
+            int_call(&program, &array, "get", &["I"], vec![DexValue::Int(0)]),
+            Some(DexExecutionResult::Int(7))
+        );
+    }
+
+    // cite: libcore AtomicIntegerArray.java#incrementAndGet, decrementAndGet, addAndGet
+    #[test]
+    fn libcore_atomic_integer_array_add_and_get_returns_the_updated_value() {
+        let program = DexProgram::new(Vec::new());
+        let array = construct_atomic_integer_array(&program, 1);
+
+        assert_eq!(
+            int_call(
+                &program,
+                &array,
+                "incrementAndGet",
+                &["I"],
+                vec![DexValue::Int(0)]
+            ),
+            Some(DexExecutionResult::Int(1))
+        );
+        assert_eq!(
+            int_call(
+                &program,
+                &array,
+                "decrementAndGet",
+                &["I"],
+                vec![DexValue::Int(0)]
+            ),
+            Some(DexExecutionResult::Int(0))
+        );
+        assert_eq!(
+            int_call(
+                &program,
+                &array,
+                "addAndGet",
+                &["I", "I"],
+                vec![DexValue::Int(0), DexValue::Int(7)]
+            ),
+            Some(DexExecutionResult::Int(7))
+        );
+    }
+
+    // cite: libcore AtomicIntegerArray.java#compareAndSet
+    #[test]
+    fn libcore_atomic_integer_array_compare_and_set_reports_whether_it_swapped() {
+        let program = DexProgram::new(Vec::new());
+        let array = construct_atomic_integer_array(&program, 1);
+
+        assert_eq!(
+            call(
+                &program,
+                &array,
+                "compareAndSet",
+                "Z",
+                &["I", "I", "I"],
+                vec![DexValue::Int(0), DexValue::Int(0), DexValue::Int(4)]
+            ),
+            Some(DexExecutionResult::Int(1))
+        );
+        assert_eq!(
+            call(
+                &program,
+                &array,
+                "compareAndSet",
+                "Z",
+                &["I", "I", "I"],
+                vec![DexValue::Int(0), DexValue::Int(0), DexValue::Int(5)]
+            ),
+            Some(DexExecutionResult::Int(0))
+        );
+        assert_eq!(
+            int_call(&program, &array, "get", &["I"], vec![DexValue::Int(0)]),
+            Some(DexExecutionResult::Int(4))
+        );
     }
 }

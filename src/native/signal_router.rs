@@ -169,7 +169,8 @@ fn current_frame_base(context: Option<usize>, action: &Action) -> Option<usize> 
             }
         }
     }
-    Some((base as usize - FRAME_BYTES) & !15)
+    let frame = (base as usize).checked_sub(FRAME_BYTES)? & !15;
+    signal_frame::frame_is_writable(frame).then_some(frame)
 }
 
 fn stack_record(on_alternate: bool) -> StackRecord {

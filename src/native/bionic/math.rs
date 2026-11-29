@@ -1,3 +1,4 @@
+use super::super::quad;
 use super::export::{data_in_libm, in_libc, in_libm};
 use super::guest_mem::write_value;
 
@@ -36,6 +37,7 @@ host_functions! {
     roundf(x: f32) -> f32; truncf(x: f32) -> f32;
     atan2(x: f64, y: f64) -> f64; hypot(x: f64, y: f64) -> f64; pow(x: f64, y: f64) -> f64; fmod(x: f64, y: f64) -> f64;
     remainder(x: f64, y: f64) -> f64; copysign(x: f64, y: f64) -> f64; nextafter(x: f64, y: f64) -> f64; fdim(x: f64, y: f64) -> f64;
+    nexttoward(x: f64, y: f64) -> f64; nexttowardf(x: f32, y: f64) -> f32;
     fmax(x: f64, y: f64) -> f64; fmin(x: f64, y: f64) -> f64;
     atan2f(x: f32, y: f32) -> f32; hypotf(x: f32, y: f32) -> f32; powf(x: f32, y: f32) -> f32; fmodf(x: f32, y: f32) -> f32;
     remainderf(x: f32, y: f32) -> f32; copysignf(x: f32, y: f32) -> f32; nextafterf(x: f32, y: f32) -> f32; fdimf(x: f32, y: f32) -> f32;
@@ -71,6 +73,78 @@ macro_rules! binary_f32 {
 
 macro_rules! to_integer {
     ($($name:ident: $argument:ident),*) => { $( in_libm(stringify!($name), |context| context.ret_i64(unsafe { host::$name(context.$argument(0)) })); )* };
+}
+
+macro_rules! unary_quad {
+    ($($name:ident: $host:ident),* $(,)?) => {
+        $(
+            in_libm(stringify!($name), |context| {
+                match quad_to_double(stringify!($name), context.arg_quad(0)) {
+                    Some(value) => {
+                        context.ret_quad(quad::f64_to_quad(unsafe { host::$host(value) }))
+                    }
+                    None => context.ret_quad(0),
+                }
+            });
+        )*
+    };
+}
+
+macro_rules! binary_quad {
+    ($($name:ident: $host:ident),* $(,)?) => {
+        $(
+            in_libm(stringify!($name), |context| {
+                let arguments = [context.arg_quad(0), context.arg_quad(1)];
+                match quad_arguments(stringify!($name), arguments) {
+                    Some([first, second]) => {
+                        context.ret_quad(quad::f64_to_quad(unsafe { host::$host(first, second) }))
+                    }
+                    None => context.ret_quad(0),
+                }
+            });
+        )*
+    };
+}
+
+macro_rules! quad_to_integer {
+    ($($name:ident: $host:ident => $ret:ident),* $(,)?) => {
+        $(
+            in_libm(stringify!($name), |context| {
+                match quad_to_double(stringify!($name), context.arg_quad(0)) {
+                    Some(value) => context.$ret(unsafe { host::$host(value) }),
+                    None => context.$ret(0),
+                }
+            });
+        )*
+    };
+}
+
+fn refuse_quad_precision(name: &str) {
+    let primitive = format!("libm {name} beyond the double precision long double model");
+    crate::missing::record(
+        &primitive,
+        &format!(
+            "FIXME: libm {name} argument needs more than 53 significand bits; next missing primitive: {primitive}"
+        ),
+    );
+}
+
+fn quad_to_double(name: &str, value: u128) -> Option<f64> {
+    match quad::quad_to_f64_exact(value) {
+        Some(value) => Some(value),
+        None => {
+            refuse_quad_precision(name);
+            None
+        }
+    }
+}
+
+fn quad_arguments<const COUNT: usize>(name: &str, values: [u128; COUNT]) -> Option<[f64; COUNT]> {
+    let mut converted = [0f64; COUNT];
+    for (index, value) in values.into_iter().enumerate() {
+        converted[index] = quad_to_double(name, value)?;
+    }
+    Some(converted)
 }
 
 fn ilogb_bionic(value: f64) -> i32 {
@@ -346,6 +420,223 @@ fn register_pointer_results() {
     });
 }
 
+fn register_long_double() {
+    // cite: bionic e_acosl.c#acosl
+    unary_quad!(acosl: acos);
+    // cite: bionic e_acoshl.c#acoshl
+    unary_quad!(acoshl: acosh);
+    // cite: bionic e_asinl.c#asinl
+    unary_quad!(asinl: asin);
+    // cite: bionic s_asinhl.c#asinhl
+    unary_quad!(asinhl: asinh);
+    // cite: bionic s_atanl.c#atanl
+    unary_quad!(atanl: atan);
+    // cite: bionic e_atanhl.c#atanhl
+    unary_quad!(atanhl: atanh);
+    // cite: bionic e_atan2l.c#atan2l
+    binary_quad!(atan2l: atan2);
+    // cite: bionic s_cbrtl.c#cbrtl
+    unary_quad!(cbrtl: cbrt);
+    // cite: bionic s_ceill.c#ceill
+    unary_quad!(ceill: ceil);
+    // cite: bionic s_cosl.c#cosl
+    unary_quad!(cosl: cos);
+    // cite: bionic e_coshl.c#coshl
+    unary_quad!(coshl: cosh);
+    // cite: bionic s_erfl.c#erfl, erfcl
+    unary_quad!(erfl: erf, erfcl: erfc);
+    // cite: bionic s_expl.c#expl, expm1l
+    unary_quad!(expl: exp, expm1l: expm1);
+    // cite: bionic s_exp2l.c#exp2l
+    unary_quad!(exp2l: exp2);
+    // cite: bionic s_fdim.c#fdiml
+    binary_quad!(fdiml: fdim);
+    // cite: bionic s_floorl.c#floorl
+    unary_quad!(floorl: floor);
+    // cite: bionic s_fmal.c#fmal
+    in_libm("fmal", |context| {
+        let arguments = [
+            context.arg_quad(0),
+            context.arg_quad(1),
+            context.arg_quad(2),
+        ];
+        match quad_arguments("fmal", arguments) {
+            Some([first, second, third]) => context.ret_quad(quad::f64_to_quad(unsafe {
+                host::fma(first, second, third)
+            })),
+            None => context.ret_quad(0),
+        }
+    });
+    // cite: bionic s_fmaxl.c#fmaxl
+    binary_quad!(fmaxl: fmax);
+    // cite: bionic s_fminl.c#fminl
+    binary_quad!(fminl: fmin);
+    // cite: bionic e_fmodl.c#fmodl
+    binary_quad!(fmodl: fmod);
+    // cite: bionic s_frexpl.c#frexpl
+    in_libm("frexpl", |context| {
+        match quad_to_double("frexpl", context.arg_quad(0)) {
+            Some(value) => {
+                let mut exponent = 0i32;
+                let fraction = unsafe { host::frexp(value, &mut exponent) };
+                write_value::<i32>(context.arg_ptr(0), exponent);
+                context.ret_quad(quad::f64_to_quad(fraction));
+            }
+            None => {
+                write_value::<i32>(context.arg_ptr(0), 0);
+                context.ret_quad(0);
+            }
+        }
+    });
+    // cite: bionic e_hypotl.c#hypotl
+    binary_quad!(hypotl: hypot);
+    // cite: bionic s_ilogbl.c#ilogbl
+    in_libm("ilogbl", |context| {
+        match quad_to_double("ilogbl", context.arg_quad(0)) {
+            Some(value) => context.ret_i32(ilogb_bionic(value)),
+            None => context.ret_i32(0),
+        }
+    });
+    // cite: bionic s_scalbnl.c#scalbnl, ldexpl
+    in_libm("ldexpl", |context| {
+        match quad_to_double("ldexpl", context.arg_quad(0)) {
+            Some(value) => context.ret_quad(quad::f64_to_quad(unsafe {
+                host::ldexp(value, context.arg_i32(0))
+            })),
+            None => context.ret_quad(0),
+        }
+    });
+    in_libm("scalbnl", |context| {
+        match quad_to_double("scalbnl", context.arg_quad(0)) {
+            Some(value) => context.ret_quad(quad::f64_to_quad(unsafe {
+                host::scalbn(value, context.arg_i32(0))
+            })),
+            None => context.ret_quad(0),
+        }
+    });
+    // cite: bionic e_lgammal.c#lgammal
+    in_libm("lgammal", |context| {
+        match quad_to_double("lgammal", context.arg_quad(0)) {
+            Some(value) => {
+                let mut sign = 0i32;
+                let result = unsafe { host::lgamma_r(value, &mut sign) };
+                write_value::<i32>(signgam_address(), sign);
+                context.ret_quad(quad::f64_to_quad(result));
+            }
+            None => context.ret_quad(0),
+        }
+    });
+    // cite: bionic s_llrintl.c#llrintl
+    quad_to_integer!(llrintl: llrint => ret_i64);
+    // cite: bionic s_llroundl.c#llroundl
+    quad_to_integer!(llroundl: llround => ret_i64);
+    // cite: bionic s_logl.c#logl, log10l, log1pl, log2l
+    unary_quad!(logl: log, log10l: log10, log1pl: log1p, log2l: log2);
+    // cite: bionic s_logbl.c#logbl
+    unary_quad!(logbl: logb);
+    // cite: bionic s_lrintl.c#lrintl
+    quad_to_integer!(lrintl: lrint => ret_i64);
+    // cite: bionic s_lroundl.c#lroundl
+    quad_to_integer!(lroundl: lround => ret_i64);
+    // cite: bionic s_modfl.c#modfl
+    in_libm("modfl", |context| {
+        match quad_to_double("modfl", context.arg_quad(0)) {
+            Some(value) => {
+                let mut whole = 0f64;
+                let fraction = unsafe { host::modf(value, &mut whole) };
+                write_value::<u128>(context.arg_ptr(0), quad::f64_to_quad(whole));
+                context.ret_quad(quad::f64_to_quad(fraction));
+            }
+            None => {
+                write_value::<u128>(context.arg_ptr(0), 0);
+                context.ret_quad(0);
+            }
+        }
+    });
+    // cite: bionic s_nanl.c#nanl
+    in_libm("nanl", |context| {
+        let words = nan_words(
+            super::guest_mem::optional_cstr(context.arg_ptr(0)).unwrap_or(b""),
+            4,
+        );
+        let payload = u128::from(words[0])
+            | (u128::from(words[1]) << 32)
+            | (u128::from(words[2]) << 64)
+            | (u128::from(words[3]) << 96);
+        let exponent = 0x7fffu128 << 112;
+        context.ret_quad((payload & !exponent) | exponent | (1u128 << 111));
+    });
+    // cite: bionic s_nearbyint.c#nearbyintl
+    unary_quad!(nearbyintl: nearbyint);
+    // cite: bionic s_nextafterl.c#nextafterl, nexttowardl
+    binary_quad!(nextafterl: nextafter, nexttowardl: nextafter);
+    // cite: bionic e_powl.c#powl
+    binary_quad!(powl: pow);
+    // cite: bionic e_remainderl.c#remainderl
+    binary_quad!(remainderl: remainder);
+    // cite: bionic s_remquol.c#remquol
+    in_libm("remquol", |context| {
+        let arguments = [context.arg_quad(0), context.arg_quad(1)];
+        match quad_arguments("remquol", arguments) {
+            Some([first, second]) => {
+                let mut quotient = 0i32;
+                let remainder = unsafe { host::remquo(first, second, &mut quotient) };
+                write_value::<i32>(context.arg_ptr(0), quotient);
+                context.ret_quad(quad::f64_to_quad(remainder));
+            }
+            None => {
+                write_value::<i32>(context.arg_ptr(0), 0);
+                context.ret_quad(0);
+            }
+        }
+    });
+    // cite: bionic s_rintl.c#rintl
+    unary_quad!(rintl: rint);
+    // cite: bionic s_roundl.c#roundl
+    unary_quad!(roundl: round);
+    // cite: bionic s_scalbln.c#scalblnl
+    in_libm("scalblnl", |context| {
+        match quad_to_double("scalblnl", context.arg_quad(0)) {
+            Some(value) => context.ret_quad(quad::f64_to_quad(unsafe {
+                host::scalbln(value, context.arg_u64(0) as i64)
+            })),
+            None => context.ret_quad(0),
+        }
+    });
+    // cite: bionic s_sinl.c#sinl
+    unary_quad!(sinl: sin);
+    // cite: bionic e_sinhl.c#sinhl
+    unary_quad!(sinhl: sinh);
+    // cite: bionic e_sqrtl.c#sqrtl
+    unary_quad!(sqrtl: sqrt);
+    // cite: bionic s_tanl.c#tanl
+    unary_quad!(tanl: tan);
+    // cite: bionic s_tanhl.c#tanhl
+    unary_quad!(tanhl: tanh);
+    // cite: bionic fake_long_double.c#tgammal
+    unary_quad!(tgammal: tgamma);
+    // cite: bionic s_truncl.c#truncl
+    unary_quad!(truncl: trunc);
+    // cite: bionic s_nexttoward.c#nexttoward
+    in_libm("nexttoward", |context| {
+        match quad_to_double("nexttoward", context.arg_quad(1)) {
+            Some(toward) => {
+                context.ret_f64(unsafe { host::nexttoward(context.arg_f64(0), toward) })
+            }
+            None => context.ret_f64(0.0),
+        }
+    });
+    // cite: bionic s_nexttowardf.c#nexttowardf
+    in_libm("nexttowardf", |context| {
+        match quad_to_double("nexttowardf", context.arg_quad(1)) {
+            Some(toward) => {
+                context.ret_f32(unsafe { host::nexttowardf(context.arg_f32(0), toward) })
+            }
+            None => context.ret_f32(0.0),
+        }
+    });
+}
+
 pub fn register() {
     unary_f64!(
         acos, asin, atan, cos, sin, tan, acosh, asinh, atanh, cosh, sinh, tanh, exp, exp2, expm1,
@@ -374,5 +665,6 @@ pub fn register() {
     to_integer!(lrint: arg_f64, llrint: arg_f64, lround: arg_f64, llround: arg_f64, lrintf: arg_f32, llrintf: arg_f32, lroundf: arg_f32, llroundf: arg_f32);
     register_adapted();
     register_pointer_results();
+    register_long_double();
     register_classification();
 }

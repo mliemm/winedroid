@@ -792,6 +792,17 @@ impl DexRunInvocationHandler<'_> {
             return Ok(invocation_result_from_execution(result));
         }
 
+        // cite: art interpreter_common.h#DoInvoke, FindMethodToCall
+        if let Some(receiver_descriptor) = object_receiver_dispatch_descriptor(&invocation) {
+            if let Some(result) = self.program.invoke_builtin_method_from_class_hierarchy(
+                receiver_descriptor,
+                &method,
+                &invocation,
+            )? {
+                return Ok(invocation_result_from_execution(result));
+            }
+        }
+
         // cite: libcore AbstractList.java#listIterator
         if matches!(
             method.class_descriptor.as_str(),
@@ -1424,5 +1435,154 @@ impl DexRunInvocationHandler<'_> {
         }
         let target = self.program.start_activity_target_class(invocation)?;
         self.program.disabled_explicit_activity_exception(&target)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collection_method(
+        class_descriptor: &str,
+        name: &str,
+        return_type: &str,
+        parameters: &[&str],
+    ) -> DexMethodId {
+        DexMethodId {
+            class_descriptor: class_descriptor.to_owned(),
+            name: name.to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: String::new(),
+                return_type: return_type.to_owned(),
+                parameters: parameters.iter().map(|value| (*value).to_owned()).collect(),
+            },
+        }
+    }
+
+    fn program_with_method(method: DexMethodId) -> (DexProgram, Rc<DexMethodId>) {
+        let method = Rc::new(method);
+        let program = DexProgram::new(Vec::new());
+        program.caches.borrow_mut().method_ids = vec![vec![Some(Rc::clone(&method))]];
+        (program, method)
+    }
+
+    fn invocation(kind: DexInvokeKind, arguments: Vec<DexValue>) -> DexInvocation {
+        DexInvocation {
+            kind,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: arguments.into_iter().collect(),
+        }
+    }
+
+    fn invoke_supported(
+        program: &DexProgram,
+        kind: DexInvokeKind,
+        arguments: Vec<DexValue>,
+    ) -> Result<DexInvocationResult> {
+        let mut handler = DexRunInvocationHandler {
+            program,
+            current_dex_file_index: 0,
+            current_class_descriptor: Some("Ldispatch/Caller;".to_owned()),
+            depth: 0,
+        };
+        handler.invoke_supported(invocation(kind, arguments))
+    }
+
+    fn collection_with_two_entries(program: &DexProgram, class_descriptor: &str) -> DexValue {
+        let collection = program.allocate_object(class_descriptor.to_owned());
+        for value in ["first", "second"] {
+            program
+                .add_collection_value(&invocation(
+                    DexInvokeKind::Virtual,
+                    vec![collection.clone(), DexValue::String(Rc::from(value))],
+                ))
+                .expect("collection accepts entries");
+        }
+        collection
+    }
+
+    fn builtin_family_answered(program: &DexProgram, method: &Rc<DexMethodId>) -> bool {
+        program
+            .caches
+            .borrow()
+            .builtin_family_hints
+            .contains_key(&(Rc::as_ptr(method) as usize))
+    }
+
+    // cite: libcore Collection.java#size
+    // cite: libcore PriorityQueue.java#size
+    #[test]
+    fn invoke_interface_queue_size_reaches_priority_queue_builtin() {
+        let (program, _) =
+            program_with_method(collection_method("Ljava/util/Queue;", "size", "I", &[]));
+        let queue = collection_with_two_entries(&program, "Ljava/util/PriorityQueue;");
+
+        assert_eq!(
+            invoke_supported(&program, DexInvokeKind::Interface, vec![queue]).unwrap(),
+            DexInvocationResult::RawValue(DexPendingResult::from_value(DexValue::Int(2)))
+        );
+    }
+
+    // cite: libcore Collection.java#size
+    // cite: libcore TreeSet.java#size
+    #[test]
+    fn invoke_interface_navigable_set_size_reaches_tree_set_builtin() {
+        let (program, _) = program_with_method(collection_method(
+            "Ljava/util/NavigableSet;",
+            "size",
+            "I",
+            &[],
+        ));
+        let set = collection_with_two_entries(&program, "Ljava/util/TreeSet;");
+
+        assert_eq!(
+            invoke_supported(&program, DexInvokeKind::Interface, vec![set]).unwrap(),
+            DexInvocationResult::RawValue(DexPendingResult::from_value(DexValue::Int(2)))
+        );
+    }
+
+    // cite: libcore PriorityQueue.java#size
+    #[test]
+    fn invoke_virtual_priority_queue_size_keeps_concrete_builtin_path() {
+        let (program, method) = program_with_method(collection_method(
+            "Ljava/util/PriorityQueue;",
+            "size",
+            "I",
+            &[],
+        ));
+        let queue = collection_with_two_entries(&program, "Ljava/util/PriorityQueue;");
+
+        assert_eq!(
+            invoke_supported(&program, DexInvokeKind::Virtual, vec![queue]).unwrap(),
+            DexInvocationResult::RawValue(DexPendingResult::from_value(DexValue::Int(2)))
+        );
+        assert!(builtin_family_answered(&program, &method));
+    }
+
+    // cite: libcore Deque.java#size
+    // cite: libcore LinkedList.java#size
+    #[test]
+    fn invoke_interface_deque_size_keeps_enumerated_interface_arm() {
+        let (program, method) =
+            program_with_method(collection_method("Ljava/util/Deque;", "size", "I", &[]));
+        let list = collection_with_two_entries(&program, "Ljava/util/LinkedList;");
+
+        assert_eq!(
+            invoke_supported(&program, DexInvokeKind::Interface, vec![list]).unwrap(),
+            DexInvocationResult::RawValue(DexPendingResult::from_value(DexValue::Int(2)))
+        );
+        assert!(builtin_family_answered(&program, &method));
+    }
+
+    // cite: art interpreter_common.h#DoInvoke
+    #[test]
+    fn invoke_static_queue_size_does_not_dispatch_through_receiver_hierarchy() {
+        let (program, _) =
+            program_with_method(collection_method("Ljava/util/Queue;", "size", "I", &[]));
+        let queue = collection_with_two_entries(&program, "Ljava/util/PriorityQueue;");
+
+        let error = invoke_supported(&program, DexInvokeKind::Static, vec![queue]).unwrap_err();
+        assert!(error.to_string().contains("Ljava/util/Queue;.size()I"));
     }
 }

@@ -1436,44 +1436,18 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
-        if matches!(
-            method.class_descriptor.as_str(),
-            "Ljava/util/ArrayDeque;"
-                | "Ljava/util/LinkedList;"
-                | "Ljava/util/concurrent/ConcurrentLinkedDeque;"
-                | "Ljava/util/concurrent/LinkedBlockingDeque;"
-        ) && method.name != "<init>"
+        if is_deque_dispatch_descriptor(&method.class_descriptor)
+            && method.name != "<init>"
             && !self.guest_overrides(method, invocation)
         {
-            if let Some(result) = self.array_deque_method(method, invocation?) {
-                return Some(result);
-            }
-        }
-
-        if method.class_descriptor == "Ljava/util/ArrayDeque;" {
-            if method.name == "offer" && method.proto.descriptor_is("(Ljava/lang/Object;)Z") {
-                // cite: libcore ArrayDeque.java#offer, offerLast, addLast
-                let invocation = invocation?;
-                self.array_deque_add_last(invocation).ok()??;
-                return Some(DexExecutionResult::Int(1));
-            }
-            if method.name == "offerLast" && method.proto.descriptor_is("(Ljava/lang/Object;)Z") {
-                // cite: libcore ArrayDeque.java#offerLast, addLast
-                let invocation = invocation?;
-                self.array_deque_add_last(invocation).ok()??;
-                return Some(DexExecutionResult::Int(1));
-            }
-            if method.name == "add" && method.proto.descriptor_is("(Ljava/lang/Object;)Z") {
-                // cite: libcore ArrayDeque.java#add, addLast
-                let invocation = invocation?;
-                self.array_deque_add_last(invocation).ok()??;
-                return Some(DexExecutionResult::Int(1));
-            }
-            if method.name == "addLast" && method.proto.descriptor_is("(Ljava/lang/Object;)V") {
-                // cite: libcore ArrayDeque.java#addLast
-                let invocation = invocation?;
-                self.array_deque_add_last(invocation).ok()??;
-                return Some(DexExecutionResult::Void);
+            if let Some(invocation) = invocation {
+                if let Some(receiver_class) = self.deque_receiver_class(invocation) {
+                    if let Some(result) =
+                        self.array_deque_method(&receiver_class, method, invocation)
+                    {
+                        return Some(result);
+                    }
+                }
             }
         }
 
@@ -1534,13 +1508,59 @@ fn random_uuid_string() -> Option<String> {
     ))
 }
 
+// cite: libcore Deque.java#Deque
+// cite: libcore Queue.java#Queue
+// cite: libcore BlockingDeque.java#BlockingDeque
+// cite: libcore BlockingQueue.java#BlockingQueue
+fn is_deque_dispatch_descriptor(class_descriptor: &str) -> bool {
+    matches!(
+        class_descriptor,
+        "Ljava/util/ArrayDeque;"
+            | "Ljava/util/LinkedList;"
+            | "Ljava/util/concurrent/ConcurrentLinkedDeque;"
+            | "Ljava/util/concurrent/LinkedBlockingDeque;"
+            | "Ljava/util/Deque;"
+            | "Ljava/util/Queue;"
+            | "Ljava/util/concurrent/BlockingDeque;"
+            | "Ljava/util/concurrent/BlockingQueue;"
+    )
+}
+
+// cite: libcore ArrayDeque.java#ArrayDeque
+// cite: libcore LinkedList.java#LinkedList
+// cite: libcore ConcurrentLinkedDeque.java#ConcurrentLinkedDeque
+// cite: libcore LinkedBlockingDeque.java#LinkedBlockingDeque
+fn is_supported_deque_class(class_descriptor: &str) -> bool {
+    matches!(
+        class_descriptor,
+        "Ljava/util/ArrayDeque;"
+            | "Ljava/util/LinkedList;"
+            | "Ljava/util/concurrent/ConcurrentLinkedDeque;"
+            | "Ljava/util/concurrent/LinkedBlockingDeque;"
+    )
+}
+
 impl DexProgram {
-    // cite: libcore ArrayDeque.java#size, isEmpty, peek, peekFirst, peekLast, poll, pollFirst, pollLast, push, addFirst, offerFirst, pop, removeFirst, removeLast, clear
+    // cite: art interpreter_common.h#DoInvoke, FindMethodToCall
+    fn deque_receiver_class(&self, invocation: &DexInvocation) -> Option<String> {
+        let mut current = value_class_descriptor(invocation.arguments.first()?)?.to_owned();
+        let mut visited = HashSet::new();
+        while visited.insert(current.clone()) {
+            if is_supported_deque_class(&current) {
+                return Some(current);
+            }
+            current = self.superclass_descriptor(&current)?;
+        }
+        None
+    }
+
+    // cite: libcore ArrayDeque.java#size, isEmpty, peek, peekFirst, peekLast, poll, pollFirst, pollLast, push, addFirst, offerFirst, pop, removeFirst, removeLast, clear, getFirst, getLast, iterator
     // cite: libcore ConcurrentLinkedDeque.java#size, isEmpty, peekFirst, peekLast, pollFirst, pollLast, push, addFirst, offerFirst, pop, removeFirst, removeLast, clear
     // cite: libcore LinkedBlockingDeque.java#putFirst, putLast, offerLast, takeFirst, takeLast
     // cite: libcore LinkedList.java#descendingIterator, peekLast, pollLast, push, pop, linkLast
     fn array_deque_method(
         &self,
+        receiver_class: &str,
         method: &DexMethodId,
         invocation: &DexInvocation,
     ) -> Option<DexExecutionResult> {
@@ -1566,7 +1586,7 @@ impl DexProgram {
             ("push" | "addFirst" | "putFirst" | "addLast" | "putLast", "(Ljava/lang/Object;)V")
             | ("offerFirst" | "offerLast" | "offer" | "add", "(Ljava/lang/Object;)Z") => {
                 let item = invocation.arguments.get(1)?;
-                let permits_null = method.class_descriptor == "Ljava/util/LinkedList;";
+                let permits_null = receiver_class == "Ljava/util/LinkedList;";
                 if !permits_null && matches!(item, DexValue::Null | DexValue::Int(0)) {
                     drop(runtime);
                     return Some(self.null_pointer_exception_result());
@@ -1616,9 +1636,31 @@ impl DexProgram {
                     }
                 }
             }
+            ("getFirst", "()Ljava/lang/Object;") => match values.first().cloned() {
+                Some(first) => DexExecutionResult::Value(first),
+                None => {
+                    drop(runtime);
+                    return Some(DexExecutionResult::Throw(
+                        self.allocate_object("Ljava/util/NoSuchElementException;".to_owned()),
+                    ));
+                }
+            },
+            ("getLast", "()Ljava/lang/Object;") => match values.last().cloned() {
+                Some(last) => DexExecutionResult::Value(last),
+                None => {
+                    drop(runtime);
+                    return Some(DexExecutionResult::Throw(
+                        self.allocate_object("Ljava/util/NoSuchElementException;".to_owned()),
+                    ));
+                }
+            },
             ("clear", "()V") => {
                 values.clear();
                 DexExecutionResult::Void
+            }
+            ("iterator", "()Ljava/util/Iterator;") => {
+                drop(runtime);
+                DexExecutionResult::Value(self.collection_iterator(deque)?)
             }
             ("descendingIterator", "()Ljava/util/Iterator;") => {
                 let reversed = values.iter().rev().cloned().collect();

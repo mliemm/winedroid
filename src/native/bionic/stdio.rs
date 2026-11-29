@@ -140,8 +140,45 @@ pub extern "C" fn flush_all_streams() {
     stream::flush_all();
 }
 
+fn getchar(context: &mut CallContext) {
+    // cite: bionic stdio.cpp#getchar, getc
+    let stream = match stream_at(standard(0)) {
+        Ok(stream) => stream,
+        Err(failure) => return finish_int(context, failure),
+    };
+    match stream::read_byte(&stream) {
+        Ok(Some(byte)) => context.ret_i32(i32::from(byte)),
+        Ok(None) => context.ret_i32(-1),
+        Err(errno) => {
+            context.set_errno(errno);
+            context.ret_i32(-1);
+        }
+    }
+}
+
+fn putchar(context: &mut CallContext) {
+    // cite: bionic stdio.cpp#putchar, putc
+    let stream = match stream_at(standard(1)) {
+        Ok(stream) => stream,
+        Err(failure) => return finish_int(context, failure),
+    };
+    let byte = [context.arg_i32(0) as u8];
+    match stream::write_bytes(&stream, byte.as_ptr() as usize, 1) {
+        Ok(1) => context.ret_i32(i32::from(byte[0])),
+        Ok(_) => {
+            context.set_errno(EIO);
+            context.ret_i32(-1);
+        }
+        Err(errno) => {
+            context.set_errno(errno);
+            context.ret_i32(-1);
+        }
+    }
+}
+
 pub fn register() {
     super::atexit::set_stdio_cleanup(flush_all_streams);
+    super::temp_file::register();
     for name in ["fopen", "fopen64"] {
         in_libc(name, move |context: &mut CallContext| {
             match (
@@ -430,6 +467,8 @@ pub fn register() {
             }
         });
     }
+    in_libc("getchar", getchar);
+    in_libc("putchar", putchar);
     for name in ["fgets", "fgets_unlocked"] {
         in_libc(name, move |context: &mut CallContext| {
             let stream = match file_of(context, 2) {
@@ -812,4 +851,98 @@ pub fn register() {
             context.set_errno(EBADF);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::native::bionic::fd_table::{FdEntry, FdKind};
+    use crate::native::bionic::linux_abi::open;
+    use crate::native::bionic::linux_abi::stdio as flags;
+    use crate::native::bridge_test_support::register_all;
+    use crate::native::thread_test_support::shim;
+
+    fn pipe() -> (i32, i32) {
+        let mut ends = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        fd_table::adopt(
+            ends[0],
+            FdEntry::new(FdKind::Host, "pipe-read", open::RDONLY),
+        );
+        fd_table::adopt(
+            ends[1],
+            FdEntry::new(FdKind::Host, "pipe-write", open::WRONLY),
+        );
+        (ends[0], ends[1])
+    }
+
+    fn close(fd: i32) {
+        fd_table::take(fd);
+        unsafe { libc::close(fd) };
+    }
+
+    fn swap_standard(index: usize, replacement: &Arc<Stream>) -> Arc<Stream> {
+        let file = standard(index);
+        let original = stream::of(file).expect("standard stream");
+        stream::detach(file);
+        stream::attach(file, replacement);
+        original
+    }
+
+    fn restore_standard(index: usize, original: &Arc<Stream>) {
+        let file = standard(index);
+        stream::detach(file);
+        stream::attach(file, original);
+    }
+
+    #[test]
+    fn getchar_reads_the_next_byte_from_the_guest_stdin_stream() {
+        // cite: bionic stdio.cpp#getchar, getc
+        register_all();
+        let (read_end, write_end) = pipe();
+        assert_eq!(
+            unsafe { libc::write(write_end, b"A".as_ptr() as *const _, 1) },
+            1
+        );
+        close(write_end);
+        let replacement = stream::create(read_end, true, false, stream::IONBF, false, flags::SRD);
+        let original = swap_standard(0, &replacement);
+
+        assert_eq!(shim("getchar").invoke().unwrap().i32(), i32::from(b'A'));
+        assert_eq!(shim("getchar").invoke().unwrap().i32(), -1);
+
+        restore_standard(0, &original);
+        close(read_end);
+    }
+
+    #[test]
+    fn putchar_writes_the_byte_to_the_guest_stdout_stream_and_returns_it() {
+        // cite: bionic stdio.cpp#putchar, putc
+        register_all();
+        let (read_end, write_end) = pipe();
+        let replacement = stream::create(write_end, false, true, stream::IONBF, false, flags::SWR);
+        let original = swap_standard(1, &replacement);
+
+        assert_eq!(
+            shim("putchar").i32(i32::from(b'A')).invoke().unwrap().i32(),
+            i32::from(b'A')
+        );
+        assert_eq!(
+            shim("putchar").i32(0x1FF).invoke().unwrap().i32(),
+            0xFF,
+            "the byte is truncated to unsigned char"
+        );
+
+        restore_standard(1, &original);
+        let mut received = [0u8; 2];
+        assert_eq!(
+            unsafe { libc::read(read_end, received.as_mut_ptr() as *mut _, 2) },
+            2
+        );
+        assert_eq!(received, [b'A', 0xFF]);
+        close(read_end);
+        close(write_end);
+    }
 }

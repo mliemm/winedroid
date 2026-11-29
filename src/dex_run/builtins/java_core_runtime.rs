@@ -2152,6 +2152,155 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
+        // cite: libcore Thread.java#getStackTrace
+        // cite: art dalvik_system_VMStack.cc#VMStack_getThreadStackTrace
+        // cite: art thread.cc#Thread::InternalStackTraceToStackTraceElementArray, CreateStackTraceElement
+        if method.class_descriptor == "Ljava/lang/Thread;"
+            && method.name == "getStackTrace"
+            && method
+                .proto
+                .descriptor_is("()[Ljava/lang/StackTraceElement;")
+        {
+            let invocation = invocation?;
+            thread_reference(invocation)?;
+
+            return Some(DexExecutionResult::Value(self.thread_stack_trace()));
+        }
+
+        // cite: libcore StackTraceElement.java#StackTraceElement, declaringClass, methodName, fileName, lineNumber
+        if method.class_descriptor == "Ljava/lang/StackTraceElement;"
+            && method.name == "<init>"
+            && method
+                .proto
+                .descriptor_is("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V")
+        {
+            let invocation = invocation?;
+            let [element, declaring_class, method_name, file_name, line_number] =
+                invocation.arguments.as_slice()
+            else {
+                return None;
+            };
+            let DexValue::Int(line_number) = line_number else {
+                return None;
+            };
+            if !dex_value_is_object_like(element) {
+                return None;
+            }
+            let Some(declaring_class) = stack_trace_element_required_string(declaring_class) else {
+                return Some(DexExecutionResult::Throw(
+                    self.stack_trace_element_null_argument("Declaring class is null"),
+                ));
+            };
+            let Some(method_name) = stack_trace_element_required_string(method_name) else {
+                return Some(DexExecutionResult::Throw(
+                    self.stack_trace_element_null_argument("Method name is null"),
+                ));
+            };
+            self.write_stored_instance_field(
+                element,
+                &stack_trace_element_declaring_class_field(),
+                DexValue::String(declaring_class),
+            );
+            self.write_stored_instance_field(
+                element,
+                &stack_trace_element_method_name_field(),
+                DexValue::String(method_name),
+            );
+            if let DexValue::String(file_name) = file_name {
+                self.write_stored_instance_field(
+                    element,
+                    &stack_trace_element_file_name_field(),
+                    DexValue::String(std::rc::Rc::clone(file_name)),
+                );
+            }
+            self.write_stored_instance_field(
+                element,
+                &stack_trace_element_line_number_field(),
+                DexValue::Int(*line_number),
+            );
+
+            return Some(DexExecutionResult::Void);
+        }
+
+        // cite: libcore StackTraceElement.java#getClassName
+        if method.class_descriptor == "Ljava/lang/StackTraceElement;"
+            && method.name == "getClassName"
+            && method.proto.descriptor_is("()Ljava/lang/String;")
+        {
+            let invocation = invocation?;
+            let value = self.stack_trace_element_string_field(
+                invocation,
+                &stack_trace_element_declaring_class_field(),
+            )?;
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
+        // cite: libcore StackTraceElement.java#getMethodName
+        if method.class_descriptor == "Ljava/lang/StackTraceElement;"
+            && method.name == "getMethodName"
+            && method.proto.descriptor_is("()Ljava/lang/String;")
+        {
+            let invocation = invocation?;
+            let value = self.stack_trace_element_string_field(
+                invocation,
+                &stack_trace_element_method_name_field(),
+            )?;
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
+        // cite: libcore StackTraceElement.java#getFileName
+        if method.class_descriptor == "Ljava/lang/StackTraceElement;"
+            && method.name == "getFileName"
+            && method.proto.descriptor_is("()Ljava/lang/String;")
+        {
+            let invocation = invocation?;
+            let value = self.stack_trace_element_string_field(
+                invocation,
+                &stack_trace_element_file_name_field(),
+            )?;
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
+        // cite: libcore StackTraceElement.java#getLineNumber
+        if method.class_descriptor == "Ljava/lang/StackTraceElement;"
+            && method.name == "getLineNumber"
+            && method.proto.descriptor_is("()I")
+        {
+            let invocation = invocation?;
+            let value = self.stack_trace_element_line_number(invocation)?;
+
+            return Some(DexExecutionResult::Int(value));
+        }
+
+        // cite: libcore StackTraceElement.java#isNativeMethod
+        if method.class_descriptor == "Ljava/lang/StackTraceElement;"
+            && method.name == "isNativeMethod"
+            && method.proto.descriptor_is("()Z")
+        {
+            let invocation = invocation?;
+            let value = self.stack_trace_element_line_number(invocation)?;
+
+            return Some(DexExecutionResult::Int(i32::from(
+                value == STACK_TRACE_ELEMENT_NATIVE_LINE_NUMBER,
+            )));
+        }
+
+        // cite: libcore StackTraceElement.java#toString
+        if method.class_descriptor == "Ljava/lang/StackTraceElement;"
+            && method.name == "toString"
+            && method.proto.descriptor_is("()Ljava/lang/String;")
+        {
+            let invocation = invocation?;
+            let value = self.stack_trace_element_to_string(invocation)?;
+
+            return Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from(value),
+            )));
+        }
+
         if method.class_descriptor == "Ljava/lang/Thread$UncaughtExceptionHandler;"
             && method.name == "uncaughtException"
             && method
@@ -2776,6 +2925,121 @@ impl DexProgram {
             Some(DexValue::Int(priority)) => priority,
             _ => 5,
         }
+    }
+
+    // cite: art thread.cc#Thread::InternalStackTraceToStackTraceElementArray, CreateStackTraceElement
+    fn thread_stack_trace(&self) -> DexValue {
+        let frame = self.allocate_stack_trace_element(
+            "java.lang.Thread",
+            "getStackTrace",
+            None,
+            STACK_TRACE_ELEMENT_NATIVE_LINE_NUMBER,
+        );
+
+        self.allocate_filled_array("[Ljava/lang/StackTraceElement;".to_owned(), vec![frame])
+    }
+
+    // cite: art thread.cc#CreateStackTraceElement
+    fn allocate_stack_trace_element(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        file_name: Option<&str>,
+        line_number: i32,
+    ) -> DexValue {
+        let element = self.allocate_object("Ljava/lang/StackTraceElement;".to_owned());
+        self.write_stored_instance_field(
+            &element,
+            &stack_trace_element_declaring_class_field(),
+            DexValue::String(std::rc::Rc::from(class_name)),
+        );
+        self.write_stored_instance_field(
+            &element,
+            &stack_trace_element_method_name_field(),
+            DexValue::String(std::rc::Rc::from(method_name)),
+        );
+        if let Some(file_name) = file_name {
+            self.write_stored_instance_field(
+                &element,
+                &stack_trace_element_file_name_field(),
+                DexValue::String(std::rc::Rc::from(file_name)),
+            );
+        }
+        self.write_stored_instance_field(
+            &element,
+            &stack_trace_element_line_number_field(),
+            DexValue::Int(line_number),
+        );
+
+        element
+    }
+
+    // cite: libcore StackTraceElement.java#StackTraceElement
+    fn stack_trace_element_null_argument(&self, message: &str) -> DexValue {
+        self.allocate_generated_exception(DexGeneratedException {
+            class_descriptor: "Ljava/lang/NullPointerException;".to_owned(),
+            detail_message: Some(message.to_owned()),
+        })
+    }
+
+    fn stack_trace_element_string_field(
+        &self,
+        invocation: &DexInvocation,
+        field: &DexFieldId,
+    ) -> Option<DexValue> {
+        match self.read_stored_instance_field(invocation.arguments.first()?, field) {
+            Some(value @ DexValue::String(_)) => Some(value),
+            _ => Some(DexValue::Null),
+        }
+    }
+
+    fn stack_trace_element_line_number(&self, invocation: &DexInvocation) -> Option<i32> {
+        match self.read_stored_instance_field(
+            invocation.arguments.first()?,
+            &stack_trace_element_line_number_field(),
+        ) {
+            Some(DexValue::Int(line_number)) => Some(line_number),
+            _ => None,
+        }
+    }
+
+    // cite: libcore StackTraceElement.java#toString
+    fn stack_trace_element_to_string(&self, invocation: &DexInvocation) -> Option<String> {
+        let element = invocation.arguments.first()?;
+        let DexValue::String(class_name) =
+            self.read_stored_instance_field(element, &stack_trace_element_declaring_class_field())?
+        else {
+            return None;
+        };
+        let DexValue::String(method_name) =
+            self.read_stored_instance_field(element, &stack_trace_element_method_name_field())?
+        else {
+            return None;
+        };
+        let line_number = self.stack_trace_element_line_number(invocation)?;
+        let file_name = match self
+            .read_stored_instance_field(element, &stack_trace_element_file_name_field())
+        {
+            Some(DexValue::String(file_name)) => Some(file_name),
+            _ => None,
+        };
+
+        let mut result = format!("{class_name}.{method_name}");
+        if line_number == STACK_TRACE_ELEMENT_NATIVE_LINE_NUMBER {
+            result.push_str("(Native Method)");
+        } else if let Some(file_name) = file_name {
+            if line_number >= 0 {
+                result.push_str(&format!("({file_name}:{line_number})"));
+            } else {
+                result.push_str(&format!("({file_name})"));
+            }
+        } else if line_number >= 0 {
+            result.push_str(&format!("(Unknown Source:{line_number})"));
+        } else {
+            result.push_str("(Unknown Source)");
+        }
+
+        Some(result)
     }
 
     fn initialize_thread(&self, invocation: &DexInvocation, descriptor: &str) -> Option<()> {
@@ -4476,6 +4740,53 @@ fn thread_name_field() -> DexFieldId {
     }
 }
 
+// cite: libcore StackTraceElement.java#isNativeMethod
+const STACK_TRACE_ELEMENT_NATIVE_LINE_NUMBER: i32 = -2;
+
+// cite: libcore StackTraceElement.java#StackTraceElement
+fn stack_trace_element_required_string(value: &DexValue) -> Option<std::rc::Rc<str>> {
+    match value {
+        DexValue::String(value) => Some(std::rc::Rc::clone(value)),
+        _ => None,
+    }
+}
+
+// cite: libcore StackTraceElement.java#declaringClass
+fn stack_trace_element_declaring_class_field() -> DexFieldId {
+    DexFieldId {
+        class_descriptor: "Ljava/lang/StackTraceElement;".to_owned(),
+        type_descriptor: "Ljava/lang/String;".to_owned(),
+        name: "declaringClass".to_owned(),
+    }
+}
+
+// cite: libcore StackTraceElement.java#methodName
+fn stack_trace_element_method_name_field() -> DexFieldId {
+    DexFieldId {
+        class_descriptor: "Ljava/lang/StackTraceElement;".to_owned(),
+        type_descriptor: "Ljava/lang/String;".to_owned(),
+        name: "methodName".to_owned(),
+    }
+}
+
+// cite: libcore StackTraceElement.java#fileName
+fn stack_trace_element_file_name_field() -> DexFieldId {
+    DexFieldId {
+        class_descriptor: "Ljava/lang/StackTraceElement;".to_owned(),
+        type_descriptor: "Ljava/lang/String;".to_owned(),
+        name: "fileName".to_owned(),
+    }
+}
+
+// cite: libcore StackTraceElement.java#lineNumber
+fn stack_trace_element_line_number_field() -> DexFieldId {
+    DexFieldId {
+        class_descriptor: "Ljava/lang/StackTraceElement;".to_owned(),
+        type_descriptor: "I".to_owned(),
+        name: "lineNumber".to_owned(),
+    }
+}
+
 // cite: frameworks-base SystemClock.java#currentThreadTimeMillis
 // cite: art time_utils.cc#ThreadCpuNanoTime, CLOCK_THREAD_CPUTIME_ID
 fn thread_cpu_millis() -> Option<i64> {
@@ -4574,4 +4885,361 @@ fn runtime_heap_bytes() -> (i64, i64, i64) {
     };
 
     (max, max, free)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_invocation(arguments: Vec<DexValue>) -> DexInvocation {
+        DexInvocation {
+            kind: crate::dex_interpreter::DexInvokeKind::Virtual,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: arguments.into_iter().collect(),
+        }
+    }
+
+    fn test_method(
+        class_descriptor: &str,
+        name: &str,
+        return_type: &str,
+        parameters: &[&str],
+    ) -> DexMethodId {
+        DexMethodId {
+            class_descriptor: class_descriptor.to_owned(),
+            name: name.to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: String::new(),
+                return_type: return_type.to_owned(),
+                parameters: parameters
+                    .iter()
+                    .map(|parameter| (*parameter).to_owned())
+                    .collect(),
+            },
+        }
+    }
+
+    fn test_thread() -> DexValue {
+        DexValue::Reference(std::rc::Rc::from("Ljava/lang/Thread;:main"))
+    }
+
+    fn stack_trace_element_field(name: &str, type_descriptor: &str) -> DexFieldId {
+        DexFieldId {
+            class_descriptor: "Ljava/lang/StackTraceElement;".to_owned(),
+            type_descriptor: type_descriptor.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    fn stack_trace_element_string(
+        program: &DexProgram,
+        element: &DexValue,
+        name: &str,
+    ) -> DexValue {
+        program
+            .read_stored_instance_field(
+                element,
+                &stack_trace_element_field(name, "Ljava/lang/String;"),
+            )
+            .unwrap_or(DexValue::Null)
+    }
+
+    fn stack_trace_element_line_number(program: &DexProgram, element: &DexValue) -> i32 {
+        match program
+            .read_stored_instance_field(element, &stack_trace_element_field("lineNumber", "I"))
+        {
+            Some(DexValue::Int(line_number)) => line_number,
+            _ => panic!("StackTraceElement.lineNumber must be an int"),
+        }
+    }
+
+    fn stack_trace_element_to_string(program: &DexProgram, element: &DexValue) -> String {
+        let method = test_method(
+            "Ljava/lang/StackTraceElement;",
+            "toString",
+            "Ljava/lang/String;",
+            &[],
+        );
+        let invocation = test_invocation(vec![element.clone()]);
+        let Some(DexExecutionResult::Value(DexValue::String(text))) =
+            program.invoke_builtin_method(&method, Some(&invocation))
+        else {
+            panic!("StackTraceElement.toString must return a String");
+        };
+
+        text.to_string()
+    }
+
+    fn construct_stack_trace_element(
+        program: &DexProgram,
+        element: &DexValue,
+        declaring_class: DexValue,
+        method_name: DexValue,
+        file_name: DexValue,
+        line_number: i32,
+    ) -> DexExecutionResult {
+        let method = test_method(
+            "Ljava/lang/StackTraceElement;",
+            "<init>",
+            "V",
+            &[
+                "Ljava/lang/String;",
+                "Ljava/lang/String;",
+                "Ljava/lang/String;",
+                "I",
+            ],
+        );
+        let invocation = test_invocation(vec![
+            element.clone(),
+            declaring_class,
+            method_name,
+            file_name,
+            DexValue::Int(line_number),
+        ]);
+
+        program
+            .invoke_builtin_method(&method, Some(&invocation))
+            .expect("StackTraceElement constructor must be implemented")
+    }
+
+    fn text(value: &str) -> DexValue {
+        DexValue::String(std::rc::Rc::from(value))
+    }
+
+    #[test]
+    fn thread_get_stack_trace_returns_a_non_null_array_libcore_thread_java_get_stack_trace() {
+        let program = DexProgram::new(Vec::new());
+        let method = test_method(
+            "Ljava/lang/Thread;",
+            "getStackTrace",
+            "[Ljava/lang/StackTraceElement;",
+            &[],
+        );
+        let invocation = test_invocation(vec![test_thread()]);
+
+        let Some(DexExecutionResult::Value(trace)) =
+            program.invoke_builtin_method(&method, Some(&invocation))
+        else {
+            panic!("Thread.getStackTrace must return a StackTraceElement array");
+        };
+        assert_eq!(
+            value_class_descriptor(&trace).as_deref(),
+            Some("[Ljava/lang/StackTraceElement;")
+        );
+        assert_eq!(program.array_length(&trace), Some(1));
+    }
+
+    #[test]
+    fn thread_get_stack_trace_names_the_get_stack_trace_frame_art_thread_cc_create_stack_trace_element(
+    ) {
+        let program = DexProgram::new(Vec::new());
+        let method = test_method(
+            "Ljava/lang/Thread;",
+            "getStackTrace",
+            "[Ljava/lang/StackTraceElement;",
+            &[],
+        );
+        let invocation = test_invocation(vec![test_thread()]);
+        let Some(DexExecutionResult::Value(trace)) =
+            program.invoke_builtin_method(&method, Some(&invocation))
+        else {
+            panic!("Thread.getStackTrace must return a StackTraceElement array");
+        };
+        let frame = program
+            .read_array_value(&trace, 0)
+            .expect("Thread.getStackTrace must name the frame it stands in for");
+
+        assert_eq!(
+            stack_trace_element_string(&program, &frame, "declaringClass"),
+            text("java.lang.Thread")
+        );
+        assert_eq!(
+            stack_trace_element_string(&program, &frame, "methodName"),
+            text("getStackTrace")
+        );
+        assert_eq!(
+            stack_trace_element_string(&program, &frame, "fileName"),
+            DexValue::Null
+        );
+        assert_eq!(stack_trace_element_line_number(&program, &frame), -2);
+    }
+
+    #[test]
+    fn stack_trace_element_to_string_native_method_libcore_stack_trace_element_java_to_string() {
+        let program = DexProgram::new(Vec::new());
+        let method = test_method(
+            "Ljava/lang/Thread;",
+            "getStackTrace",
+            "[Ljava/lang/StackTraceElement;",
+            &[],
+        );
+        let invocation = test_invocation(vec![test_thread()]);
+        let Some(DexExecutionResult::Value(trace)) =
+            program.invoke_builtin_method(&method, Some(&invocation))
+        else {
+            panic!("Thread.getStackTrace must return a StackTraceElement array");
+        };
+        let frame = program.read_array_value(&trace, 0).expect("frame");
+
+        assert_eq!(
+            stack_trace_element_to_string(&program, &frame),
+            "java.lang.Thread.getStackTrace(Native Method)"
+        );
+    }
+
+    #[test]
+    fn stack_trace_element_constructor_and_accessors_libcore_stack_trace_element_java_stack_trace_element(
+    ) {
+        let program = DexProgram::new(Vec::new());
+        let element = program.allocate_object("Ljava/lang/StackTraceElement;".to_owned());
+        let constructor = test_method(
+            "Ljava/lang/StackTraceElement;",
+            "<init>",
+            "V",
+            &[
+                "Ljava/lang/String;",
+                "Ljava/lang/String;",
+                "Ljava/lang/String;",
+                "I",
+            ],
+        );
+        let invocation = test_invocation(vec![
+            element.clone(),
+            text("com.example.Thing"),
+            text("run"),
+            text("Thing.java"),
+            DexValue::Int(42),
+        ]);
+        assert_eq!(
+            program.invoke_builtin_method(&constructor, Some(&invocation)),
+            Some(DexExecutionResult::Void)
+        );
+
+        let accessor = |name: &str, return_type: &str| {
+            test_method("Ljava/lang/StackTraceElement;", name, return_type, &[])
+        };
+        let accessor_invocation = test_invocation(vec![element.clone()]);
+        assert_eq!(
+            program.invoke_builtin_method(
+                &accessor("getClassName", "Ljava/lang/String;"),
+                Some(&accessor_invocation)
+            ),
+            Some(DexExecutionResult::Value(text("com.example.Thing")))
+        );
+        assert_eq!(
+            program.invoke_builtin_method(
+                &accessor("getMethodName", "Ljava/lang/String;"),
+                Some(&accessor_invocation)
+            ),
+            Some(DexExecutionResult::Value(text("run")))
+        );
+        assert_eq!(
+            program.invoke_builtin_method(
+                &accessor("getFileName", "Ljava/lang/String;"),
+                Some(&accessor_invocation)
+            ),
+            Some(DexExecutionResult::Value(text("Thing.java")))
+        );
+        assert_eq!(
+            program
+                .invoke_builtin_method(&accessor("getLineNumber", "I"), Some(&accessor_invocation)),
+            Some(DexExecutionResult::Int(42))
+        );
+        assert_eq!(
+            program.invoke_builtin_method(
+                &accessor("isNativeMethod", "Z"),
+                Some(&accessor_invocation)
+            ),
+            Some(DexExecutionResult::Int(0))
+        );
+    }
+
+    #[test]
+    fn stack_trace_element_to_string_file_and_line_libcore_stack_trace_element_java_to_string() {
+        let program = DexProgram::new(Vec::new());
+        let element = program.allocate_object("Ljava/lang/StackTraceElement;".to_owned());
+        assert_eq!(
+            construct_stack_trace_element(
+                &program,
+                &element,
+                text("com.example.Thing"),
+                text("run"),
+                text("Thing.java"),
+                42
+            ),
+            DexExecutionResult::Void
+        );
+        assert_eq!(
+            stack_trace_element_to_string(&program, &element),
+            "com.example.Thing.run(Thing.java:42)"
+        );
+    }
+
+    #[test]
+    fn stack_trace_element_to_string_unknown_source_with_dex_pc_libcore_stack_trace_element_java_to_string(
+    ) {
+        let program = DexProgram::new(Vec::new());
+        let element = program.allocate_object("Ljava/lang/StackTraceElement;".to_owned());
+        assert_eq!(
+            construct_stack_trace_element(
+                &program,
+                &element,
+                text("com.example.Thing"),
+                text("run"),
+                DexValue::Null,
+                7
+            ),
+            DexExecutionResult::Void
+        );
+        assert_eq!(
+            stack_trace_element_to_string(&program, &element),
+            "com.example.Thing.run(Unknown Source:7)"
+        );
+    }
+
+    #[test]
+    fn stack_trace_element_to_string_file_without_line_libcore_stack_trace_element_java_to_string()
+    {
+        let program = DexProgram::new(Vec::new());
+        let element = program.allocate_object("Ljava/lang/StackTraceElement;".to_owned());
+        assert_eq!(
+            construct_stack_trace_element(
+                &program,
+                &element,
+                text("com.example.Thing"),
+                text("run"),
+                text("Thing.java"),
+                -1
+            ),
+            DexExecutionResult::Void
+        );
+        assert_eq!(
+            stack_trace_element_to_string(&program, &element),
+            "com.example.Thing.run(Thing.java)"
+        );
+    }
+
+    #[test]
+    fn stack_trace_element_constructor_rejects_null_declaring_class_libcore_stack_trace_element_java_stack_trace_element(
+    ) {
+        let program = DexProgram::new(Vec::new());
+        let element = program.allocate_object("Ljava/lang/StackTraceElement;".to_owned());
+        let result = construct_stack_trace_element(
+            &program,
+            &element,
+            DexValue::Null,
+            text("run"),
+            DexValue::Null,
+            0,
+        );
+        let DexExecutionResult::Throw(exception) = result else {
+            panic!("StackTraceElement(null, ...) must throw");
+        };
+        assert_eq!(
+            value_class_descriptor(&exception).as_deref(),
+            Some("Ljava/lang/NullPointerException;")
+        );
+    }
 }

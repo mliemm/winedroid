@@ -114,7 +114,10 @@ checked in binaries byte for byte.
   random, sysconf, properties, time, locale, ctype, liblog). Several functions
   return values the tests compare with an oracle named in the test.
 - `libfx_math.so`: libm and fenv calls (`ilogb`, `nan`, `lgamma`, rounding
-  modes, exception flags, `fabsl`, `copysignl`).
+  modes, exception flags, `fabsl`, `copysignl`, and the long double surface
+  `sinl`, `sqrtl`, `powl`, `fmal`, `frexpl`, `modfl`, `remquol`, `ldexpl`,
+  `scalbnl`, `scalblnl`, `nanl`, `lgammal`, `ilogbl`, `lrintl`, `llrintl`,
+  `lroundl`, `llroundl`, `nexttoward`, `nexttowardf`).
 - `libfx_dlmain.so`: guest calls of `dlopen`, `dlsym`, `dlerror`, `dladdr`,
   `dlclose` and `dl_iterate_phdr` against the other fixtures.
 - `libfx_io.so`: the printf family (integers, strings, characters, pointers,

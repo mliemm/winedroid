@@ -1,5 +1,6 @@
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod android_assets;
+pub mod android_looper;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod bionic;
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]

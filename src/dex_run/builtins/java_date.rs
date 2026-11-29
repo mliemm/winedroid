@@ -41,6 +41,36 @@ impl DexProgram {
             }
         }
 
+        if method.class_descriptor == "Ljava/util/TimeZone;" {
+            match (method.name.as_str(), descriptor.as_str()) {
+                ("getTimeZone", "(Ljava/lang/String;)Ljava/util/TimeZone;") => {
+                    // cite: libcore TimeZone.java#getTimeZone
+                    let invocation = invocation?;
+                    let id = match invocation.arguments.first()? {
+                        DexValue::String(id) => id,
+                        DexValue::Null | DexValue::Int(0) => {
+                            return Some(DexExecutionResult::Throw(
+                                self.time_zone_null_id_exception(),
+                            ));
+                        }
+                        _ => return None,
+                    };
+
+                    return Some(DexExecutionResult::Value(self.time_zone_for_id(id)));
+                }
+                ("getID", "()Ljava/lang/String;") => {
+                    // cite: libcore TimeZone.java#getID, ID
+                    let invocation = invocation?;
+                    let id = self.time_zone_id(invocation.arguments.first()?)?;
+
+                    return Some(DexExecutionResult::Value(DexValue::String(
+                        std::rc::Rc::from(id),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
         let is_date_format = matches!(
             method.class_descriptor.as_str(),
             "Ljava/text/DateFormat;" | "Ljava/text/SimpleDateFormat;"
@@ -149,6 +179,49 @@ impl DexProgram {
         formatter
     }
 
+    // cite: libcore TimeZone.java#getTimeZone
+    fn time_zone_for_id(&self, id: &str) -> DexValue {
+        if id.len() == 3 && matches!(id, "GMT" | "UTC") {
+            return self.allocate_time_zone(id);
+        }
+        if !time_zone_id_is_offset_form(id) && crate::tzdata::zone_rules_for_id(id).is_some() {
+            return self.allocate_time_zone(id);
+        }
+        if id.len() > 3 && id.starts_with("GMT") {
+            if let Some(clean_id) = custom_gmt_time_zone_id(id) {
+                return self.allocate_time_zone(&clean_id);
+            }
+        }
+
+        self.allocate_time_zone("GMT")
+    }
+
+    fn allocate_time_zone(&self, id: &str) -> DexValue {
+        let zone = self.allocate_object("Ljava/util/TimeZone;".to_owned());
+        self.write_stored_instance_field(
+            &zone,
+            &time_zone_id_field(),
+            DexValue::String(std::rc::Rc::from(id)),
+        );
+
+        zone
+    }
+
+    fn time_zone_id(&self, zone: &DexValue) -> Option<String> {
+        match self.read_stored_instance_field(zone, &time_zone_id_field())? {
+            DexValue::String(id) => Some(id.to_string()),
+            _ => None,
+        }
+    }
+
+    // cite: libcore TimeZone.java#getTimeZone
+    fn time_zone_null_id_exception(&self) -> DexValue {
+        self.allocate_generated_exception(DexGeneratedException {
+            class_descriptor: "Ljava/lang/NullPointerException;".to_owned(),
+            detail_message: Some("id == null".to_owned()),
+        })
+    }
+
     fn write_date_format_pattern(&self, formatter: &DexValue, pattern: String) -> Option<()> {
         self.write_stored_instance_field(
             formatter,
@@ -210,6 +283,67 @@ fn date_millis_field() -> DexFieldId {
         type_descriptor: "J".to_owned(),
         name: "fastTime".to_owned(),
     }
+}
+
+// cite: libcore TimeZone.java#getID, ID
+fn time_zone_id_field() -> DexFieldId {
+    DexFieldId {
+        class_descriptor: "Ljava/util/TimeZone;".to_owned(),
+        type_descriptor: "Ljava/lang/String;".to_owned(),
+        name: "ID".to_owned(),
+    }
+}
+
+// cite: libcore ZoneId.java#of
+fn time_zone_id_is_offset_form(id: &str) -> bool {
+    if matches!(id, "Z" | "UTC" | "GMT" | "UT") {
+        return true;
+    }
+    if id.starts_with('+') || id.starts_with('-') {
+        return true;
+    }
+
+    ["UTC", "GMT", "UT"].iter().any(|prefix| {
+        id.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('+') || rest.starts_with('-'))
+    })
+}
+
+// cite: libcore TimeZone.java#getCustomTimeZone, CUSTOM_ZONE_ID_PATTERN
+fn custom_gmt_time_zone_id(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("GMT")?;
+    let sign = match rest.as_bytes().first()? {
+        b'+' => '+',
+        b'-' => '-',
+        _ => return None,
+    };
+    let (hour, minute) = custom_gmt_zone_offset_parts(&rest[1..])?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+
+    Some(format!("GMT{sign}{hour:02}:{minute:02}"))
+}
+
+fn custom_gmt_zone_offset_parts(body: &str) -> Option<(u32, u32)> {
+    for hour_digits_len in [2usize, 1] {
+        let Some(hour_digits) = body.get(..hour_digits_len) else {
+            continue;
+        };
+        if !hour_digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let remainder = &body[hour_digits_len..];
+        let minute_digits = remainder.strip_prefix(':').unwrap_or(remainder);
+        if minute_digits.is_empty() {
+            return Some((hour_digits.parse().ok()?, 0));
+        }
+        if minute_digits.len() == 2 && minute_digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Some((hour_digits.parse().ok()?, minute_digits.parse().ok()?));
+        }
+    }
+
+    None
 }
 
 fn throwable_detail_message_field() -> DexFieldId {
@@ -703,6 +837,138 @@ mod tests {
     #[test]
     fn rejects_unparseable_input() {
         assert_eq!(parse_date_pattern("yyyy-MM-dd", "not-a-date"), None);
+    }
+
+    fn time_zone_invocation(arguments: Vec<DexValue>) -> DexInvocation {
+        DexInvocation {
+            kind: crate::dex_interpreter::DexInvokeKind::Static,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: arguments.into_iter().collect(),
+        }
+    }
+
+    fn time_zone_method(name: &str, return_type: &str, parameters: &[&str]) -> DexMethodId {
+        DexMethodId {
+            class_descriptor: "Ljava/util/TimeZone;".to_owned(),
+            name: name.to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: String::new(),
+                return_type: return_type.to_owned(),
+                parameters: parameters
+                    .iter()
+                    .map(|parameter| (*parameter).to_owned())
+                    .collect(),
+            },
+        }
+    }
+
+    fn get_time_zone(program: &DexProgram, id: DexValue) -> DexExecutionResult {
+        let method = time_zone_method(
+            "getTimeZone",
+            "Ljava/util/TimeZone;",
+            &["Ljava/lang/String;"],
+        );
+        let invocation = time_zone_invocation(vec![id]);
+
+        program
+            .invoke_builtin_method(&method, Some(&invocation))
+            .expect("TimeZone.getTimeZone must be implemented")
+    }
+
+    fn time_zone_id(program: &DexProgram, zone: &DexValue) -> String {
+        let method = time_zone_method("getID", "Ljava/lang/String;", &[]);
+        let invocation = time_zone_invocation(vec![zone.clone()]);
+        let Some(DexExecutionResult::Value(DexValue::String(id))) =
+            program.invoke_builtin_method(&method, Some(&invocation))
+        else {
+            panic!("TimeZone.getID must return a String");
+        };
+
+        id.to_string()
+    }
+
+    fn time_zone_id_for(program: &DexProgram, id: &str) -> String {
+        let DexExecutionResult::Value(zone) =
+            get_time_zone(program, DexValue::String(std::rc::Rc::from(id)))
+        else {
+            panic!("TimeZone.getTimeZone({id}) must return a TimeZone");
+        };
+
+        time_zone_id(program, &zone)
+    }
+
+    #[test]
+    fn time_zone_get_time_zone_returns_requested_region_id_libcore_time_zone_java_get_time_zone() {
+        let program = DexProgram::new(Vec::new());
+        if crate::tzdata::zone_rules_for_id("America/Los_Angeles").is_none() {
+            return;
+        }
+
+        assert_eq!(
+            time_zone_id_for(&program, "America/Los_Angeles"),
+            "America/Los_Angeles"
+        );
+    }
+
+    #[test]
+    fn time_zone_get_time_zone_unknown_id_returns_gmt_libcore_time_zone_java_get_time_zone() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_eq!(time_zone_id_for(&program, "Not/AZone"), "GMT");
+        assert_eq!(time_zone_id_for(&program, "PST"), "GMT");
+    }
+
+    #[test]
+    fn time_zone_get_time_zone_short_gmt_and_utc_ids_libcore_time_zone_java_get_time_zone() {
+        let program = DexProgram::new(Vec::new());
+
+        assert_eq!(time_zone_id_for(&program, "GMT"), "GMT");
+        assert_eq!(time_zone_id_for(&program, "UTC"), "UTC");
+    }
+
+    #[test]
+    fn time_zone_get_time_zone_custom_gmt_id_is_normalized_libcore_time_zone_java_get_custom_time_zone(
+    ) {
+        let program = DexProgram::new(Vec::new());
+
+        assert_eq!(time_zone_id_for(&program, "GMT-8"), "GMT-08:00");
+        assert_eq!(time_zone_id_for(&program, "GMT+8:00"), "GMT+08:00");
+        assert_eq!(time_zone_id_for(&program, "GMT+0800"), "GMT+08:00");
+    }
+
+    #[test]
+    fn time_zone_get_time_zone_rejects_out_of_range_custom_gmt_offset_libcore_time_zone_java_get_custom_time_zone(
+    ) {
+        let program = DexProgram::new(Vec::new());
+
+        assert_eq!(time_zone_id_for(&program, "GMT+25"), "GMT");
+        assert_eq!(time_zone_id_for(&program, "GMT+8:5"), "GMT");
+    }
+
+    #[test]
+    fn time_zone_get_time_zone_offset_form_id_falls_back_to_gmt_libcore_time_zone_java_get_time_zone(
+    ) {
+        let program = DexProgram::new(Vec::new());
+
+        assert_eq!(time_zone_id_for(&program, "+08:00"), "GMT");
+        assert_eq!(time_zone_id_for(&program, "UTC+8"), "GMT");
+        assert_eq!(time_zone_id_for(&program, "UT"), "GMT");
+    }
+
+    #[test]
+    fn time_zone_get_time_zone_null_id_throws_null_pointer_exception_libcore_time_zone_java_get_time_zone(
+    ) {
+        let program = DexProgram::new(Vec::new());
+        let DexExecutionResult::Throw(exception) = get_time_zone(&program, DexValue::Null) else {
+            panic!("TimeZone.getTimeZone(null) must throw");
+        };
+
+        assert_eq!(
+            value_class_descriptor(&exception).as_deref(),
+            Some("Ljava/lang/NullPointerException;")
+        );
     }
 }
 
