@@ -1,1 +1,2 @@
 tests/native_fixtures/** -text
+tests/goldens/**/*.xml -text
