@@ -164,7 +164,7 @@ fn watch_host_directory(
     let directory = crate::capability_fs::Directory::open_ambient(path).unwrap();
     let wd = instance
         .add_watch(
-            crate::fs_notify::InodeKey::of(directory.as_fd()).unwrap(),
+            crate::fs_notify::InodeKey::of(directory.host()).unwrap(),
             crate::fs_notify::IN_CREATE | crate::fs_notify::IN_CLOSE_WRITE,
         )
         .unwrap();
@@ -306,7 +306,7 @@ fn watch_host_inode(
 ) -> i32 {
     let parent = crate::capability_fs::Directory::open_ambient(path.parent().unwrap()).unwrap();
     let leaf = std::ffi::CString::new(path.file_name().unwrap().as_encoded_bytes()).unwrap();
-    let key = crate::fs_notify::InodeKey::at(parent.as_fd(), &leaf).unwrap();
+    let key = crate::fs_notify::InodeKey::at(parent.host(), &leaf).unwrap();
     instance.add_watch(key, mask).unwrap()
 }
 

@@ -1,9 +1,9 @@
 use std::ffi::CString;
 
 use super::bionic::errno::message;
-use super::bionic::strerror_table::{COUNT, TABLE};
 use super::libc_core_tests::{address_of, c_text, libc_fixture, pointer_text};
 use super::loader_test_support::{child_outcome, child_result};
+use crate::guest_errno::{COUNT, TABLE};
 
 #[test]
 fn bionic_realloc_with_size_zero_frees_and_returns_null_where_macos_returns_a_block() {

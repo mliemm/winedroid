@@ -128,6 +128,103 @@ pub fn value_of(info: usize) -> Option<Vec<u8>> {
         .map(|property| property.value.clone())
 }
 
+pub fn value_of_name(name: &[u8]) -> Option<Vec<u8>> {
+    store()
+        .properties
+        .get(name)
+        .map(|property| property.value.clone())
+}
+
 pub fn names() -> Vec<Vec<u8>> {
     store().properties.keys().cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEEDED: [(&str, &str); 16] = [
+        ("ro.build.version.sdk", profile::SDK),
+        ("ro.build.version.release", profile::RELEASE),
+        ("ro.build.version.codename", profile::CODENAME),
+        ("ro.build.fingerprint", profile::FINGERPRINT),
+        ("ro.build.display.id", profile::DISPLAY_ID),
+        ("ro.product.brand", profile::BRAND),
+        ("ro.product.manufacturer", profile::MANUFACTURER),
+        ("ro.product.model", profile::MODEL),
+        ("ro.product.device", profile::DEVICE),
+        ("ro.product.name", profile::PRODUCT),
+        ("ro.product.board", profile::BOARD),
+        ("ro.hardware", profile::HARDWARE),
+        ("ro.product.cpu.abi", profile::CPU_ABI),
+        ("ro.product.cpu.abilist", profile::CPU_ABI),
+        ("dalvik.vm.heapsize", "512m"),
+        ("dalvik.vm.heapgrowthlimit", "256m"),
+    ];
+
+    #[test]
+    fn seeded_properties_return_the_device_profile_values() {
+        for (name, value) in SEEDED {
+            assert_eq!(get(name).as_deref(), Some(value), "{name}");
+        }
+    }
+
+    #[test]
+    fn unknown_properties_return_none() {
+        assert_eq!(get("winedroid.test.absent"), None);
+        assert_eq!(get(""), None);
+        assert_eq!(get("ro.build.version.sdk.extra"), None);
+        assert_eq!(get("RO.BUILD.VERSION.SDK"), None);
+    }
+
+    #[test]
+    fn repeated_reads_return_the_same_value() {
+        let first = get("ro.build.fingerprint");
+        let second = get("ro.build.fingerprint");
+        assert_eq!(first, second);
+        assert_eq!(first.as_deref(), Some(profile::FINGERPRINT));
+    }
+
+    #[test]
+    fn timezone_property_mirrors_the_host_zone() {
+        assert_eq!(get("persist.sys.timezone"), host_system::time_zone_id());
+    }
+
+    #[test]
+    fn insert_and_remove_round_trip_through_the_store() {
+        let name = b"winedroid.test.round_trip";
+        insert(name, b"value");
+        assert_eq!(get("winedroid.test.round_trip").as_deref(), Some("value"));
+        assert!(names().contains(&name.to_vec()));
+        remove(name);
+        assert_eq!(get("winedroid.test.round_trip"), None);
+        assert!(!names().contains(&name.to_vec()));
+    }
+
+    #[test]
+    fn info_is_absent_until_set_and_value_of_finds_the_address() {
+        let name = b"winedroid.test.info";
+        insert(name, b"payload");
+        assert_eq!(info(name), None);
+        set_info(name, 0x5749_4e45);
+        assert_eq!(info(name), Some(0x5749_4e45));
+        assert_eq!(value_of(0x5749_4e45).as_deref(), Some(&b"payload"[..]));
+        set_info(name, 0);
+        assert_eq!(info(name), None);
+        remove(name);
+        assert_eq!(value_of(0x5749_4e45), None);
+    }
+
+    #[test]
+    fn ordered_names_sort_seeded_properties_by_token_length_then_token_bytes() {
+        let listing = ordered_names();
+        let seeded: Vec<&str> = listing
+            .iter()
+            .map(String::as_str)
+            .filter(|name| SEEDED.iter().any(|(seeded, _)| seeded == name))
+            .collect();
+        let mut expected: Vec<&str> = SEEDED.iter().map(|(name, _)| *name).collect();
+        expected.sort_by_key(|name| tokens(name.as_bytes()));
+        assert_eq!(seeded, expected);
+    }
 }

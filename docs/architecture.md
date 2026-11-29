@@ -85,10 +85,37 @@ Layer responsibilities:
 - `host`: OS integration: windows, event loops, browser opening, platform input,
   files, clipboard, notifications, and platform-specific glue.
 - `native`: ABI selection, ELF loading, JNI, linker behavior, Bionic-compatible
-  runtime, and CPU translation hooks.
+  runtime, and CPU translation hooks. Compiled only for aarch64 macOS; see
+  "Host platforms".
 - `unwind`: the guest unwinder: FDE lookup, the DWARF CFI interpreter, and the
   `_Unwind_*` phase machine.
 - `launch`: app startup/session setup only.
+
+Host platforms
+--------------
+
+Two desktop hosts are supported: macOS on aarch64 and Windows on x86_64. The
+boundary is expressed in cfg gates, not in a runtime switch.
+
+- `src/host_fs/mod.rs` selects `unix` or `windows` for file, mapping, and lock
+  primitives.
+- `src/host_system/mod.rs` selects `macos`, `windows`, or `unsupported`. The
+  `unsupported` fallback records a missing primitive for every host system call,
+  so a host without a backend is visible rather than silently zeroed.
+- `src/host_window.rs` selects `desktop` (winit plus softbuffer) for every
+  non-Emscripten target and `emscripten` for the browser. `WINEDROID_HEADLESS=1`
+  bypasses both with `headless`.
+- `src/native/mod.rs` gates the entire native layer on
+  `all(target_arch = "aarch64", target_os = "macos")`. There is no fallback
+  module, so a Windows build has no ELF loader, no Bionic runtime, and no JNI
+  bridge. `src/native_runtime.rs` reports that as `UnsupportedHostNative` with
+  the missing primitive `native backend for this host platform`.
+- The Cranelift JIT is gated on `feature = "jit"` and
+  `not(target_family = "wasm")`, so both desktop hosts get it and the browser
+  does not.
+
+Adding a host means adding a backend module and a cfg arm, not weakening an
+existing one.
 
 Runtime contract
 ----------------
@@ -122,7 +149,8 @@ best-effort mode; strict validation must reject that missing behavior.
   branches to make one APK look correct.
 - Native execution is either a real JNI/ELF/Bionic strategy or explicitly
   unsupported until native code is reached. Do not silently treat native code as
-  successful.
+  successful. Only aarch64 macOS has a native backend today; every other host
+  reports `native backend for this host platform`.
 
 Current refactor pressure
 -------------------------
@@ -151,6 +179,10 @@ testing harness live in [AGENTS.md](../AGENTS.md).
 
 Unwinding and dynamic loading
 -----------------------------
+
+This layer is compiled only for aarch64 macOS, together with the rest of
+`src/native`. On Windows the native layer is absent, so none of the following is
+reachable.
 
 A guest C++ library brings its own exception machinery. `libc++_shared.so`
 carries a hidden copy of libunwind and libc++abi, imports no `_Unwind_*`

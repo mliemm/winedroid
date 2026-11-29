@@ -53,6 +53,11 @@ LEGAL_FILENAMES = {
     "LICENSE",
 }
 
+GIT_METADATA_FILENAMES = {
+    ".gitattributes",
+    ".gitignore",
+}
+
 @dataclass(frozen=True)
 class Violation:
     path: Path
@@ -861,7 +866,7 @@ def scan_gitignore(path: Path) -> list[Violation]:
     for line_number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if line.startswith("#"):
             violations.append(
-                Violation(path, line_number, 1, "gitignore comments are not allowed", line)
+                Violation(path, line_number, 1, f"{path.name} comments are not allowed", line)
             )
     return violations
 
@@ -892,7 +897,7 @@ def scan_files(files: list[Path], reference_root: Path) -> tuple[list[Violation]
             violations.extend(scan_automation(path))
         elif suffix in {".html", ".md", ".xml"}:
             violations.extend(scan_markup(path))
-        elif path.name == ".gitignore":
+        elif path.name in GIT_METADATA_FILENAMES:
             violations.extend(scan_gitignore(path))
         elif suffix not in BINARY_SUFFIXES | DATA_SUFFIXES:
             violations.append(

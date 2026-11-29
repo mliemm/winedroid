@@ -9,37 +9,37 @@ use std::sync::Arc;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation,
-    FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
+    FileRenameInformation, FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_OVERWRITE, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DELETE_CHILD,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
-    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdBothDirectoryInfo,
-    FileIdBothDirectoryRestartInfo, FlushFileBuffers,
-    GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, SetFileInformationByHandle, SYNCHRONIZE,
-    UnlockFileEx, VOLUME_NAME_DOS,
+    CreateFileW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FlushFileBuffers, GetDiskFreeSpaceExW,
+    GetDiskFreeSpaceW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, LockFileEx, SetFileInformationByHandle, UnlockFileEx,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DELETE_CHILD, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING, SYNCHRONIZE,
+    VOLUME_NAME_DOS,
 };
-use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
 
 use super::{
-    FileIdentity, FileKind, LockKind, OpenFlags, RenameMode, Stat, VolumeStats, validate_leaf,
+    validate_leaf, FileIdentity, FileKind, LockKind, OpenFlags, RenameMode, Stat, VolumeStats,
 };
 
 const ERROR_INVALID_PARAMETER: i32 = 87;
@@ -99,16 +99,17 @@ impl MappedRegion {
 impl Drop for MappedRegion {
     fn drop(&mut self) {
         unsafe {
-            UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: self.address,
-            });
+            UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.address,
+                },
+            );
         }
     }
 }
 
 pub fn lock_is_busy(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock
-        || error.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+    error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
 }
 
 pub fn map_granularity() -> usize {
@@ -139,6 +140,9 @@ impl Dir {
             return Err(io::Error::last_os_error());
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+        if attributes_of(handle.as_raw_handle())? & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+        }
         let path = final_path(handle.as_raw_handle())?;
         Ok(Self {
             handle: Arc::new(handle),
@@ -204,7 +208,7 @@ impl Dir {
         if flags.contains(OpenFlags::READ) {
             access |= FILE_GENERIC_READ;
         }
-        if flags.contains(OpenFlags::WRITE) {
+        if flags.contains(OpenFlags::WRITE) && !flags.contains(OpenFlags::APPEND) {
             access |= FILE_GENERIC_WRITE;
         }
         if flags.contains(OpenFlags::APPEND) {
@@ -300,7 +304,13 @@ impl Dir {
         } else {
             options |= FILE_NON_DIRECTORY_FILE;
         }
-        let handle = nt_open(self.raw(), name, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, options)?;
+        let handle = nt_open(
+            self.raw(),
+            name,
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            options,
+        )?;
         let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
         let disposition = FILE_DISPOSITION_INFO_EX {
             Flags: FILE_DISPOSITION_FLAG_DELETE
@@ -413,12 +423,7 @@ impl Dir {
             class = FileIdBothDirectoryInfo;
             let mut offset = 0usize;
             loop {
-                let entry = unsafe {
-                    buffer
-                        .as_ptr()
-                        .add(offset)
-                        .cast::<FILE_ID_BOTH_DIR_INFO>()
-                };
+                let entry = unsafe { buffer.as_ptr().add(offset).cast::<FILE_ID_BOTH_DIR_INFO>() };
                 let name_length = unsafe { (*entry).FileNameLength } as usize / 2;
                 let name_pointer = unsafe { (*entry).FileName.as_ptr() };
                 let units = unsafe { std::slice::from_raw_parts(name_pointer, name_length) };
@@ -439,14 +444,8 @@ impl Dir {
         let mut available: u64 = 0;
         let mut total: u64 = 0;
         let mut free: u64 = 0;
-        let result = unsafe {
-            GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &mut available,
-                &mut total,
-                &mut free,
-            )
-        };
+        let result =
+            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
         if result == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -463,12 +462,16 @@ impl Dir {
                 &mut total_clusters,
             )
         };
-        let block_size = if result == 0 {
-            4096
-        } else {
-            u64::from(sectors_per_cluster).saturating_mul(u64::from(bytes_per_sector))
-        };
-        let block_size = block_size.max(1);
+        if result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let block_size = u64::from(sectors_per_cluster).saturating_mul(u64::from(bytes_per_sector));
+        if block_size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "volume reports a zero cluster size",
+            ));
+        }
         Ok(VolumeStats {
             block_size,
             total_blocks: total / block_size,
@@ -526,7 +529,7 @@ impl Dir {
         };
         let handle = nt_open(
             self.raw(),
-            c".",
+            c"",
             access,
             FILE_OPEN,
             FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
@@ -635,7 +638,6 @@ impl FileHandle {
     fn raw(&self) -> RawHandle {
         self.file.as_raw_handle()
     }
-
 
     fn lock_range(&self, offset: u64, length: u64, exclusive: bool) -> io::Result<()> {
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -822,7 +824,10 @@ fn stat_of(handle: RawHandle) -> io::Result<Stat> {
         kind,
         len,
         links: u64::from(info.nNumberOfLinks),
-        modified_millis: filetime_millis(info.ftLastWriteTime.dwLowDateTime, info.ftLastWriteTime.dwHighDateTime),
+        modified_millis: filetime_millis(
+            info.ftLastWriteTime.dwLowDateTime,
+            info.ftLastWriteTime.dwHighDateTime,
+        ),
     })
 }
 
@@ -871,11 +876,3 @@ fn is_name_collision(error: &io::Error) -> bool {
 fn is_not_found(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(2) | Some(3))
 }
-
-
-
-
-
-
-
-

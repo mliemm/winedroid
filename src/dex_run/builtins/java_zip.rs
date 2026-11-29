@@ -1303,7 +1303,12 @@ impl DexProgram {
                     let mut bytes = Vec::new();
                     file.seek(SeekFrom::Start(position as u64))
                         .and_then(|_| (&*file).take(count as u64).read_to_end(&mut bytes))
-                        .map_err(|error| self.zip_throw(IO_EXCEPTION, Some(&error.to_string())))?;
+                        .map_err(|error| {
+                            self.zip_throw(
+                                IO_EXCEPTION,
+                                Some(&crate::guest_errno::describe(&error)),
+                            )
+                        })?;
                     Ok(bytes)
                 });
             if let Ok(bytes) = &read {

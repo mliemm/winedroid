@@ -1476,8 +1476,10 @@ impl DexProgram {
         let file = match opened {
             Ok(file) => file,
             Err(error) => {
-                let exception =
-                    self.file_not_found_exception_for_path(&guest_path, &crate::guest_errno::describe(&error));
+                let exception = self.file_not_found_exception_for_path(
+                    &guest_path,
+                    &crate::guest_errno::describe(&error),
+                );
                 return Some(DexExecutionResult::Throw(exception));
             }
         };
@@ -1554,10 +1556,16 @@ impl DexProgram {
 
         // cite: libcore IoBridge.java#open
         let file = path.open_read().map_err(|error| {
-            self.file_not_found_exception_for_path(guest_path, &crate::guest_errno::describe(&error))
+            self.file_not_found_exception_for_path(
+                guest_path,
+                &crate::guest_errno::describe(&error),
+            )
         })?;
         let metadata = file.metadata().map_err(|error| {
-            self.file_not_found_exception_for_path(guest_path, &crate::guest_errno::describe(&error))
+            self.file_not_found_exception_for_path(
+                guest_path,
+                &crate::guest_errno::describe(&error),
+            )
         })?;
         if metadata.is_dir() {
             return Err(self.file_not_found_exception_for_path(guest_path, "Is a directory"));
@@ -1653,7 +1661,10 @@ impl DexProgram {
         if read_write {
             let opened = self
                 .resolved_guest_path_result(&name, ExternalStorageAccess::Write)
-                .and_then(|path| path.open_append().map_err(|error| error.to_string()));
+                .and_then(|path| {
+                    path.open_append()
+                        .map_err(|error| crate::guest_errno::describe(&error))
+                });
             match opened {
                 Ok(file) => {
                     self.runtime
@@ -1844,7 +1855,7 @@ impl DexProgram {
             Err(error) => Some(DexExecutionResult::Throw(
                 self.allocate_generated_exception(DexGeneratedException {
                     class_descriptor: "Ljava/io/IOException;".to_owned(),
-                    detail_message: Some(error.to_string()),
+                    detail_message: Some(crate::guest_errno::describe(&error)),
                 }),
             )),
         }
@@ -2155,8 +2166,10 @@ impl DexProgram {
         let file = match path.open_truncate() {
             Ok(file) => file,
             Err(error) => {
-                let exception =
-                    self.file_not_found_exception_for_path(&guest_path, &crate::guest_errno::describe(&error));
+                let exception = self.file_not_found_exception_for_path(
+                    &guest_path,
+                    &crate::guest_errno::describe(&error),
+                );
                 return Some(DexExecutionResult::Throw(exception));
             }
         };
@@ -2202,7 +2215,7 @@ impl DexProgram {
         };
         let detail = match written {
             Some(Ok(())) => return Some(DexExecutionResult::Void),
-            Some(Err(error)) => error.to_string(),
+            Some(Err(error)) => crate::guest_errno::describe(&error),
             None => "Stream closed".to_owned(),
         };
         Some(DexExecutionResult::Throw(
@@ -2256,7 +2269,10 @@ impl DexProgram {
                 Ok(file) => self.hold_file(&invocation.arguments[0], file),
                 Err(error) => {
                     return Some(DexExecutionResult::Throw(
-                        self.file_not_found_exception_for_path(&guest_path, &crate::guest_errno::describe(&error)),
+                        self.file_not_found_exception_for_path(
+                            &guest_path,
+                            &crate::guest_errno::describe(&error),
+                        ),
                     ));
                 }
             }

@@ -11,8 +11,8 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::capability_fs::Directory;
 use crate::host_fs::{
-    FileHandle, FileIdentity, FileKind, LockKind, MappedRegion, OpenFlags as HostOpenFlags,
-    lock_is_busy,
+    lock_is_busy, FileHandle, FileIdentity, FileKind, LockKind, MappedRegion,
+    OpenFlags as HostOpenFlags,
 };
 
 static VFS_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -524,7 +524,9 @@ unsafe extern "C" fn file_lock(file: *mut ffi::sqlite3_file, requested: c_int) -
         if let Err(error) = file.handle.lock(LockKind::Shared, PENDING_BYTE, 1) {
             return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, &error);
         }
-        let shared = file.handle.lock(LockKind::Shared, SHARED_FIRST, SHARED_SIZE);
+        let shared = file
+            .handle
+            .lock(LockKind::Shared, SHARED_FIRST, SHARED_SIZE);
         let _ = file.handle.lock(LockKind::Unlock, PENDING_BYTE, 1);
         if let Err(error) = shared {
             return sqlite_lock_failure(ffi::SQLITE_IOERR_LOCK, &error);
@@ -579,7 +581,8 @@ unsafe extern "C" fn file_unlock(file: *mut ffi::sqlite3_file, target: c_int) ->
 
 fn release_locks(file: &CapabilityFile, level: c_int) -> io::Result<()> {
     if level >= ffi::SQLITE_LOCK_SHARED {
-        file.handle.lock(LockKind::Unlock, SHARED_FIRST, SHARED_SIZE)?;
+        file.handle
+            .lock(LockKind::Unlock, SHARED_FIRST, SHARED_SIZE)?;
     }
     release_write_locks(file, level)
 }
@@ -779,8 +782,7 @@ unsafe extern "C" fn file_shm_unmap(file: *mut ffi::sqlite3_file, delete: c_int)
         if delete != 0 {
             match shm.lock(LockKind::Exclusive, SHM_DMS_BYTE, 1) {
                 Ok(()) => {
-                    if let (Some(state), Some(name)) =
-                        (file.state.as_ref(), file.shm_name.as_ref())
+                    if let (Some(state), Some(name)) = (file.state.as_ref(), file.shm_name.as_ref())
                     {
                         if let Err(error) = state.directory.unlink_child(name, false) {
                             if error.kind() != io::ErrorKind::NotFound {

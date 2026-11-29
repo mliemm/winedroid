@@ -7,6 +7,21 @@
 - `<name>.xml`: winedroid's WINEDROID_UI_DUMP output, frozen as the regression
   golden. validate.sh replays the journey headless and requires an exact
   `diff` match. Regenerate deliberately after an intended projection change.
+- `windows/result.xml` / `windows/closed.xml`: platform overrides for the
+  `result` and `closed` checkpoints. When validate.sh derives
+  GOLDEN_PLATFORM=windows from uname it compares against these files instead
+  of the shared ones. The only delta in both is the `input` EditText left
+  bound, `[316,52][420,137]` in the shared goldens versus `[323,52][420,137]`
+  on Windows. The right edge is pinned at 420 by `inputHorizontalScrollView`,
+  so the measured width of "2.5" is 104px in the shared goldens and 97px on
+  Windows. The Windows width is exactly Arial at 55px with 20px horizontal
+  padding: two digit advances of 30.588px plus a period advance of 15.281px
+  give 76.458px, ceiled to 77, plus 20 gives 97. The shared 104px implies a
+  period advance of 0.42 to 0.44 em against a digit advance of 0.54 em, a
+  ratio no common system font has, and no font installed on the Windows host
+  reproduces it. The shared width is therefore not explained by font metrics
+  alone and needs a regeneration on a macOS host to confirm. home, menu and
+  support are shared and match byte for byte on both.
 - `<name>.reference.xml`: the same checkpoints on real Android for parity work
   (never machine-compared by the gate).
   Device: Android Emulator "Medium_Phone_API_36.0", Android 16 (API 36),

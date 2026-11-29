@@ -4867,4 +4867,3 @@ fn builtin_closeable_close_dispatches_to_concrete_reader_close() {
         Some(DexExecutionResult::Void)
     );
 }
-

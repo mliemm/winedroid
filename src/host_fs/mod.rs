@@ -4,12 +4,15 @@ use std::io;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{Dir, FileHandle, MappedRegion, lock_is_busy, map_granularity};
+pub use unix::{lock_is_busy, map_granularity, Dir, FileHandle, MappedRegion};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Dir, FileHandle, MappedRegion, lock_is_busy, map_granularity};
+pub use windows::{lock_is_busy, map_granularity, Dir, FileHandle, MappedRegion};
+
+#[cfg(test)]
+mod contract_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
@@ -82,9 +85,17 @@ impl OpenFlags {
     }
 }
 
+#[cfg(windows)]
+const LEAF_SEPARATORS: &[u8] = b"/\\";
+#[cfg(not(windows))]
+const LEAF_SEPARATORS: &[u8] = b"/";
+
 pub fn validate_leaf(name: &CStr) -> io::Result<()> {
     let bytes = name.to_bytes();
-    if bytes.is_empty() || matches!(bytes, b"." | b"..") || bytes.contains(&b'/') {
+    if bytes.is_empty()
+        || matches!(bytes, b"." | b"..")
+        || bytes.iter().any(|byte| LEAF_SEPARATORS.contains(byte))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "directory capability requires one relative path component",

@@ -68,7 +68,7 @@ pub fn make_directory(dirfd: i32, path: &[u8], mode: u32) -> i64 {
 }
 
 fn report_created(reference: &HostRef, is_directory: bool) -> i64 {
-    crate::fs_notify::created(reference.dir.as_fd(), reference.name(), is_directory);
+    crate::fs_notify::created(reference.dir.host(), reference.name(), is_directory);
     0
 }
 
@@ -107,7 +107,7 @@ pub fn unlink_at(dirfd: i32, path: &[u8], flags: i32) -> i64 {
     } else {
         0
     };
-    let removal = crate::fs_notify::Removal::prepare(reference.dir.as_fd(), reference.name());
+    let removal = crate::fs_notify::Removal::prepare(reference.dir.host(), reference.name());
     if unsafe { libc::unlinkat(reference.dir_fd(), reference.name().as_ptr(), host_flags) } < 0 {
         from_host()
     } else {
@@ -139,9 +139,9 @@ pub fn rename_at(old_dirfd: i32, old: &[u8], new_dirfd: i32, new: &[u8], flags: 
         _ => return error(EINVAL),
     };
     let rename = crate::fs_notify::Rename::prepare(
-        source.dir.as_fd(),
+        source.dir.host(),
         source.name(),
-        destination.dir.as_fd(),
+        destination.dir.host(),
         destination.name(),
         flags == at::RENAME_EXCHANGE,
     );
@@ -461,7 +461,7 @@ fn change_directory(path: &[u8]) -> i64 {
         Ok(Resolved::Host(reference)) => match reference.stat() {
             Ok(stat) if u32::from(stat.st_mode) & S_IFMT == S_IFDIR => {
                 let hold = reference.leaf.as_ref().and_then(|leaf| {
-                    crate::fs_notify::Hold::at(reference.dir.as_fd(), leaf).map(Arc::new)
+                    crate::fs_notify::Hold::at(reference.dir.host(), leaf).map(Arc::new)
                 });
                 guest_process::set_cwd(&reference.guest_path, hold);
                 0

@@ -265,13 +265,8 @@ impl Directory {
     ) -> io::Result<()> {
         let from = self.parent(from_components)?;
         let to = to.parent(to_components)?;
-        let rename = fs_notify::Rename::prepare(
-            &from.directory,
-            &from.leaf,
-            &to.directory,
-            &to.leaf,
-            false,
-        );
+        let rename =
+            fs_notify::Rename::prepare(&from.directory, &from.leaf, &to.directory, &to.leaf, false);
         from.directory
             .rename_child(&from.leaf, &to.directory, &to.leaf, RenameMode::Replace)?;
         rename.finish();
@@ -286,13 +281,8 @@ impl Directory {
     ) -> io::Result<()> {
         let from = self.parent(from_components)?;
         let to = to.parent(to_components)?;
-        let rename = fs_notify::Rename::prepare(
-            &from.directory,
-            &from.leaf,
-            &to.directory,
-            &to.leaf,
-            false,
-        );
+        let rename =
+            fs_notify::Rename::prepare(&from.directory, &from.leaf, &to.directory, &to.leaf, false);
         from.directory
             .rename_child(&from.leaf, &to.directory, &to.leaf, RenameMode::NoReplace)?;
         rename.finish();
@@ -486,9 +476,13 @@ enum Target {
 
 fn access_flags(write: bool) -> OpenFlags {
     if write {
-        OpenFlags::WRITE.union(OpenFlags::NOFOLLOW)
+        OpenFlags::WRITE
+            .union(OpenFlags::NONBLOCK)
+            .union(OpenFlags::NOFOLLOW)
     } else {
-        OpenFlags::READ.union(OpenFlags::NOFOLLOW)
+        OpenFlags::READ
+            .union(OpenFlags::NONBLOCK)
+            .union(OpenFlags::NOFOLLOW)
     }
 }
 

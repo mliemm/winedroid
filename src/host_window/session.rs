@@ -1,6 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs;
+#[cfg(target_os = "macos")]
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
@@ -2427,7 +2429,17 @@ fn execute_automation_step(
             if *hold_ms > 0 {
                 session_touch_hold(host, x, y, *hold_ms)?;
             } else {
+                LAST_CLICK_RESULT.with(|result| {
+                    *result.borrow_mut() = None;
+                });
                 click_rendered_point(host, x, y, "Host automation tap")?;
+                if let Some(NativeClickResult::Error(error)) =
+                    LAST_CLICK_RESULT.with(|result| result.borrow_mut().take())
+                {
+                    return Err(WinedroidError::new(format!(
+                        "host automation tap failed\npoint: {x}:{y}\nerror: {error}"
+                    )));
+                }
             }
             Ok(injected_at.elapsed().as_millis() as u64)
         }

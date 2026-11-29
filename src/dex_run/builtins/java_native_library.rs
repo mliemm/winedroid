@@ -46,9 +46,22 @@ impl DexProgram {
                 }
             }
         }
-        Ok(Some(self.throw_library_error(format!(
-            "dlopen failed: library \"{filename}\" not found"
-        ))))
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        let unavailable = {
+            let primitive = "native library loader";
+            crate::missing::record(
+                primitive,
+                &format!(
+                    "FIXME: System.load cannot load a native library on this host\nlibrary: {filename}\nnext missing primitive: {primitive}"
+                ),
+            );
+            format!(
+                "dlopen failed: native library loading is not implemented on this host\nnext missing primitive: {primitive}"
+            )
+        };
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        let unavailable = format!("dlopen failed: library \"{filename}\" not found");
+        Ok(Some(self.throw_library_error(unavailable)))
     }
 
     pub(super) fn system_load_library(

@@ -3,7 +3,11 @@ use std::sync::Arc;
 use super::*;
 
 impl DexProgram {
-    pub(in crate::dex_run) fn set_attached_thread_waker(&self, _waker: Arc<dyn Fn() + Send + Sync>) {}
+    pub(in crate::dex_run) fn set_attached_thread_waker(
+        &self,
+        _waker: Arc<dyn Fn() + Send + Sync>,
+    ) {
+    }
 
     pub(in crate::dex_run) fn serve_attachment_requests(&self) -> usize {
         0

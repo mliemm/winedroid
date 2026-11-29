@@ -409,11 +409,12 @@ fn host_http_get(
         command.arg("--header").arg(format!("{name}: {value}"));
     }
 
-    let output = command
-        .arg("--")
-        .arg(url)
-        .output()
-        .map_err(|error| format!("host HTTP transport unavailable: {error}"))?;
+    let output = command.arg("--").arg(url).output().map_err(|error| {
+        format!(
+            "host HTTP transport unavailable: {}",
+            crate::guest_errno::describe(&error)
+        )
+    })?;
 
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);

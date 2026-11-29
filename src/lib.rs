@@ -20,12 +20,12 @@ mod capability_fs;
 mod capability_sqlite;
 mod cli;
 mod config;
+pub(crate) mod device_profile;
 mod dex;
 #[cfg(all(feature = "jit", not(target_family = "wasm")))]
 mod dex3oat;
 mod dex_interpreter;
 mod dex_run;
-mod device_profile;
 mod elf;
 mod error;
 mod external_storage;

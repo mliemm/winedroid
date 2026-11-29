@@ -40,7 +40,8 @@ pub fn memory() -> MemoryStats {
     };
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = (std::mem::size_of::<libc::vm_statistics64>()
-        / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+        / std::mem::size_of::<libc::integer_t>())
+        as libc::mach_msg_type_number_t;
     let status = unsafe {
         libc::host_statistics64(
             mach_host_self(),

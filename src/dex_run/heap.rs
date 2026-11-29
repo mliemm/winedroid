@@ -598,8 +598,7 @@ impl DexProgram {
         if class_descriptor != "Landroid/os/Build;" {
             return;
         }
-        let abi_list =
-            crate::property_store::get("ro.product.cpu.abilist").unwrap_or_default();
+        let abi_list = crate::property_store::get("ro.product.cpu.abilist").unwrap_or_default();
         let abis = abi_list
             .split(',')
             .filter(|abi| !abi.is_empty())

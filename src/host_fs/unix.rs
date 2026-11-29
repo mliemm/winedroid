@@ -8,7 +8,7 @@ use std::ptr;
 use rustix::fs::{self, AtFlags, Dir as RustixDir, FileType, Mode, OFlags, Stat as RustixStat};
 
 use super::{
-    FileIdentity, FileKind, LockKind, OpenFlags, RenameMode, Stat, VolumeStats, validate_leaf,
+    validate_leaf, FileIdentity, FileKind, LockKind, OpenFlags, RenameMode, Stat, VolumeStats,
 };
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
@@ -53,13 +53,16 @@ impl Drop for MappedRegion {
 
 pub fn lock_is_busy(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
-        || matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EAGAIN))
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EACCES) | Some(libc::EAGAIN)
+        )
 }
 
 pub fn map_granularity() -> usize {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page <= 0 {
-        return 4096;
+        return 1;
     }
     page as usize
 }
@@ -74,8 +77,8 @@ impl Dir {
 
     pub fn open_child(&self, name: &CStr) -> io::Result<Self> {
         validate_leaf(name)?;
-        let fd = fs::openat(&self.fd, name, DIRECTORY_FLAGS, Mode::empty())
-            .map_err(io::Error::from)?;
+        let fd =
+            fs::openat(&self.fd, name, DIRECTORY_FLAGS, Mode::empty()).map_err(io::Error::from)?;
         Ok(Self {
             fd: std::sync::Arc::new(fd),
         })
@@ -136,23 +139,20 @@ impl Dir {
                         true,
                     ));
                 }
-                Err(rustix::io::Errno::EXIST) => match fs::openat(
-                    &self.fd,
-                    name,
-                    oflags(existing),
-                    FILE_MODE,
-                ) {
-                    Ok(fd) => {
-                        return Ok((
-                            FileHandle {
-                                file: File::from(fd),
-                            },
-                            false,
-                        ));
+                Err(rustix::io::Errno::EXIST) => {
+                    match fs::openat(&self.fd, name, oflags(existing), FILE_MODE) {
+                        Ok(fd) => {
+                            return Ok((
+                                FileHandle {
+                                    file: File::from(fd),
+                                },
+                                false,
+                            ));
+                        }
+                        Err(rustix::io::Errno::NOENT) => continue,
+                        Err(error) => return Err(io::Error::from(error)),
                     }
-                    Err(rustix::io::Errno::NOENT) => continue,
-                    Err(error) => return Err(io::Error::from(error)),
-                },
+                }
                 Err(error) => return Err(io::Error::from(error)),
             }
         }
@@ -192,8 +192,8 @@ impl Dir {
     }
 
     pub fn read_dir_names(&self) -> io::Result<Vec<String>> {
-        let directory = fs::openat(&self.fd, c".", DIRECTORY_FLAGS, Mode::empty())
-            .map_err(io::Error::from)?;
+        let directory =
+            fs::openat(&self.fd, c".", DIRECTORY_FLAGS, Mode::empty()).map_err(io::Error::from)?;
         let mut entries = RustixDir::new(directory).map_err(io::Error::from)?;
         let mut names = Vec::new();
         for entry in &mut entries {
@@ -230,8 +230,8 @@ impl Dir {
 
     pub fn set_child_readonly(&self, name: &CStr, readonly: bool) -> io::Result<()> {
         validate_leaf(name)?;
-        let stat = fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)?;
+        let stat =
+            fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
         if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
@@ -277,13 +277,11 @@ impl Dir {
         loop {
             match fs::openat(&self.fd, name, flags | OFlags::EXCL, mode) {
                 Ok(fd) => return Ok((fd, true)),
-                Err(rustix::io::Errno::EXIST) => {
-                    match fs::openat(&self.fd, name, existing, mode) {
-                        Ok(fd) => return Ok((fd, false)),
-                        Err(rustix::io::Errno::NOENT) => continue,
-                        Err(error) => return Err(io::Error::from(error)),
-                    }
-                }
+                Err(rustix::io::Errno::EXIST) => match fs::openat(&self.fd, name, existing, mode) {
+                    Ok(fd) => return Ok((fd, false)),
+                    Err(rustix::io::Errno::NOENT) => continue,
+                    Err(error) => return Err(io::Error::from(error)),
+                },
                 Err(error) => return Err(io::Error::from(error)),
             }
         }
@@ -312,11 +310,15 @@ impl FileHandle {
     }
 
     pub fn identity(&self) -> io::Result<FileIdentity> {
-        fs::fstat(&self.file).map(identity_from_stat).map_err(io::Error::from)
+        fs::fstat(&self.file)
+            .map(identity_from_stat)
+            .map_err(io::Error::from)
     }
 
     pub fn stat(&self) -> io::Result<Stat> {
-        fs::fstat(&self.file).map(stat_from).map_err(io::Error::from)
+        fs::fstat(&self.file)
+            .map(stat_from)
+            .map_err(io::Error::from)
     }
 
     pub fn truncate(&self, len: u64) -> io::Result<()> {
@@ -359,10 +361,13 @@ impl FileHandle {
         if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(match lock.l_type as i32 {
-            libc::F_RDLCK => LockKind::Shared,
-            libc::F_WRLCK => LockKind::Exclusive,
-            _ => LockKind::Unlock,
+        let lock_type = lock.l_type as i32;
+        Ok(if lock_type == libc::F_RDLCK as i32 {
+            LockKind::Shared
+        } else if lock_type == libc::F_WRLCK as i32 {
+            LockKind::Exclusive
+        } else {
+            LockKind::Unlock
         })
     }
 
@@ -476,7 +481,7 @@ fn set_lock(fd: RawFd, lock_type: i16, start: u64, length: u64) -> Result<(), i3
         }
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EINTR) {
-            return Err(error.raw_os_error().unwrap_or(0));
+            return Err(error.raw_os_error().unwrap_or(libc::EIO));
         }
     }
 }

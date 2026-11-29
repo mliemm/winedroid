@@ -763,19 +763,26 @@ impl DexProgram {
         let result =
             self.execute_method(None, &resolved, Some(&[activity_receiver.clone()]), depth)?;
 
-        match result {
+        match &result {
             DexExecutionResult::Void => return Ok(()),
             DexExecutionResult::Parked(execution) => {
-                self.discard_parked_execution(&execution);
+                self.discard_parked_execution(execution);
                 return Err(WinedroidError::new(format!(
                     "Activity lifecycle callback parked without a guest-thread scheduler\nclass: {}\nmethod: {}",
                     resolved.class_descriptor,
                     resolved.method.display_signature()
                 )));
             }
-            DexExecutionResult::Int(_)
-            | DexExecutionResult::Value(_)
-            | DexExecutionResult::Throw(_) => {}
+            DexExecutionResult::Throw(throwable) => {
+                return Err(WinedroidError::new(format!(
+                    "Activity lifecycle callback threw\nclass: {}\nmethod: {}\n{}",
+                    resolved.class_descriptor,
+                    resolved.method.display_signature(),
+                    self.throwable_stack_trace_text(throwable)
+                        .unwrap_or_else(|| format!("result: {result}"))
+                )));
+            }
+            DexExecutionResult::Int(_) | DexExecutionResult::Value(_) => {}
         }
 
         Err(WinedroidError::new(format!(
@@ -962,19 +969,26 @@ impl DexProgram {
         };
         let result = self.execute_method(None, &resolved, Some(&arguments), depth)?;
 
-        match result {
+        match &result {
             DexExecutionResult::Void => return Ok(()),
             DexExecutionResult::Parked(execution) => {
-                self.discard_parked_execution(&execution);
+                self.discard_parked_execution(execution);
                 return Err(WinedroidError::new(format!(
                     "Activity lifecycle callback parked without a guest-thread scheduler\nclass: {}\nmethod: {}",
                     resolved.class_descriptor,
                     resolved.method.display_signature()
                 )));
             }
-            DexExecutionResult::Int(_)
-            | DexExecutionResult::Value(_)
-            | DexExecutionResult::Throw(_) => {}
+            DexExecutionResult::Throw(throwable) => {
+                return Err(WinedroidError::new(format!(
+                    "Activity lifecycle callback threw\nclass: {}\nmethod: {}\n{}",
+                    resolved.class_descriptor,
+                    resolved.method.display_signature(),
+                    self.throwable_stack_trace_text(throwable)
+                        .unwrap_or_else(|| format!("result: {result}"))
+                )));
+            }
+            DexExecutionResult::Int(_) | DexExecutionResult::Value(_) => {}
         }
 
         Err(WinedroidError::new(format!(

@@ -82,7 +82,7 @@ fn open_host_file(reference: &HostRef, flags: i32, mode: u32) -> i64 {
     let opening = reference
         .leaf
         .as_ref()
-        .and_then(|leaf| crate::fs_notify::Opening::begin(reference.dir.as_fd(), leaf));
+        .and_then(|leaf| crate::fs_notify::Opening::begin(reference.dir.host(), leaf));
     let (fd, created) = match (&reference.leaf, path_only) {
         (Some(leaf), false) => match reference.dir.open_leaf_reporting_creation(
             leaf,
@@ -112,13 +112,14 @@ fn open_host_file(reference: &HostRef, flags: i32, mode: u32) -> i64 {
     };
     let mut entry = FdEntry::new(kind, &reference.guest_path, recorded_flags(flags));
     if let Some(leaf) = &reference.leaf {
-        let parent = reference.dir.as_fd();
         if created {
-            crate::fs_notify::created(parent, leaf, false);
+            crate::fs_notify::created(reference.dir.host(), leaf, false);
         }
         let close_write = kind == FdKind::Host && flags & open::ACCMODE != open::RDONLY;
-        let file = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd as i32) };
-        entry.hold = crate::fs_notify::Hold::open(opening, file, close_write).map(Arc::new);
+        let stat = reference.dir.host().stat_child(leaf).ok();
+        entry.hold = opening
+            .and_then(|opening| opening.opened_with_stat(stat, close_write))
+            .map(Arc::new);
     }
     fd_table::adopt(fd as i32, entry);
     fd

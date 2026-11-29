@@ -1027,7 +1027,6 @@ fn sqlite_guest_vfs_uses_the_held_private_root_after_visible_replacement() {
     fs::remove_dir_all(app_dir).ok();
 }
 
-#[cfg(unix)]
 #[test]
 fn cts_sqlite_transactions_persist_through_guest_vfs_reopen() {
     // cite: cts SQLiteDatabaseTest.java#testTransaction

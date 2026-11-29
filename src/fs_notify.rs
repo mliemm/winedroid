@@ -46,7 +46,10 @@ impl InodeKey {
     }
 
     pub fn at(parent: &Dir, leaf: &CStr) -> Option<Self> {
-        parent.stat_child(leaf).ok().map(|stat| Self::from_identity(stat.identity))
+        parent
+            .stat_child(leaf)
+            .ok()
+            .map(|stat| Self::from_identity(stat.identity))
     }
 
     pub fn from_raw(device: u64, inode: u64) -> Self {
@@ -325,6 +328,10 @@ impl Opening {
 
     pub fn opened(self, file: &FileHandle, close_write: bool) -> Option<Hold> {
         let stat = file.stat().ok();
+        self.finish(stat, close_write)
+    }
+
+    pub fn opened_with_stat(self, stat: Option<Stat>, close_write: bool) -> Option<Hold> {
         self.finish(stat, close_write)
     }
 

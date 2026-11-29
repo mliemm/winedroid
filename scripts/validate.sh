@@ -10,6 +10,12 @@ MEDTIMER_APK="${WINEDROID_MEDTIMER_APK:-$HOME/com.exner.tools.meditationtimer_10
 OPENNOTES_APK="${WINEDROID_OPENNOTES_APK:-$HOME/com.opennotes_14.apk}"
 SMOKE_DEADLINE_SECONDS=120
 
+case "$(uname -s)" in
+  Darwin) GOLDEN_PLATFORM=macos ;;
+  MINGW*|MSYS*|CYGWIN*) GOLDEN_PLATFORM=windows ;;
+  *) GOLDEN_PLATFORM=linux ;;
+esac
+
 WINEDROID_ENV_RESET=(
   -u WINEDROID_TRACE
   -u WINEDROID_DEX_TRACE
@@ -34,7 +40,7 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/winedroid-validate.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 fail() {
-  echo "validate: FAILED — $1" >&2
+  echo "validate: FAILED: $1" >&2
   exit 1
 }
 
@@ -172,14 +178,36 @@ run_golden_journey() {
     fail "$name journey exited nonzero"
   fi
 
+  local listing="$work_dir/checkpoints.txt"
+  : >"$listing"
+  local golden
   for golden in "$golden_dir"/*.xml; do
+    [ -e "$golden" ] || continue
     case "$golden" in *.reference.xml) continue ;; esac
-    local checkpoint
-    checkpoint="$(basename "$golden")"
-    if ! diff -u "$golden" "$work_dir/$checkpoint" >&2; then
+    basename "$golden" >>"$listing"
+  done
+  if [ -d "$golden_dir/$GOLDEN_PLATFORM" ]; then
+    for golden in "$golden_dir/$GOLDEN_PLATFORM"/*.xml; do
+      [ -e "$golden" ] || continue
+      case "$golden" in *.reference.xml) continue ;; esac
+      local override
+      override="$(basename "$golden")"
+      if [ ! -f "$golden_dir/$override" ]; then
+        fail "$name journey has a $GOLDEN_PLATFORM override $override with no shared golden"
+      fi
+      printf '%s\n' "$override" >>"$listing"
+    done
+  fi
+  local checkpoint
+  while IFS= read -r checkpoint; do
+    local expected="$golden_dir/$checkpoint"
+    if [ -f "$golden_dir/$GOLDEN_PLATFORM/$checkpoint" ]; then
+      expected="$golden_dir/$GOLDEN_PLATFORM/$checkpoint"
+    fi
+    if ! diff -u "$expected" "$work_dir/$checkpoint" >&2; then
       fail "$name journey checkpoint $checkpoint no longer matches its golden (see tests/goldens/*/NOTES.md to regenerate deliberately)"
     fi
-  done
+  done < <(sort -u "$listing")
 }
 
 echo "validate: Open Calculator basic-math golden journey (UI dumps match frozen goldens)"

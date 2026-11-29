@@ -34,22 +34,87 @@ screenshots, and known issues:
 See the individual reports for what works and what doesn't, and the
 [rating definitions](https://winedroid.soham.sh/about.html#ratings).
 
+## Platform support
+
+| Host | Desktop build | Android native `.so` | Cranelift JIT |
+| --- | --- | --- | --- |
+| macOS on Apple silicon (aarch64) | Supported | Implemented | Yes |
+| Windows on x86_64 | Supported | Not implemented | Yes |
+| Browser (wasm32-unknown-emscripten) | Not applicable | Not available | No |
+
+The desktop build targets macOS on Apple silicon and Windows on x86_64. Linux is
+not a supported desktop target: `src/host_system/mod.rs` has no Linux backend, so
+the `not(any(target_os = "macos", windows))` fallback in
+`src/host_system/unsupported.rs` records a missing primitive for every host
+system call.
+
+Android native libraries are implemented only for aarch64 macOS. The whole
+`src/native` layer is gated on `all(target_arch = "aarch64", target_os = "macos")`
+in `src/native/mod.rs`, and `src/native_runtime.rs` classifies a Windows host as
+`UnsupportedHostNative`, whose missing primitive is `native backend for this host
+platform`. An APK that reaches native code on Windows reports that primitive
+instead of running the library.
+
 ## Run locally
 
-The desktop build targets macOS on Apple silicon and Windows on x86_64. Install
-a recent stable Rust toolchain and native C/C++ build tools: Xcode Command Line
-Tools on macOS, the MSVC build tools on Windows.
+Install a recent stable Rust toolchain and native C/C++ build tools: Xcode
+Command Line Tools on macOS, the MSVC build tools on Windows.
 
 ```sh
 git clone https://github.com/sohzm/winedroid.git
 cd winedroid
 cargo build --release --locked --bin winedroid
+```
+
+Run the built binary. On macOS, or on Windows inside Git Bash or MSYS2:
+
+```sh
 ./target/release/winedroid /path/to/app.apk
 ```
 
+On Windows inside PowerShell or `cmd.exe`:
+
+```powershell
+.\target\release\winedroid.exe C:\path\to\app.apk
+```
+
 App data lives in `~/.winedroid/default`. Set `WINEDROID_PREFIX` to use another
-directory. See [usage](docs/usage.md) for package management, display settings,
-and profiling.
+directory. The default prefix is resolved from `HOME` (`src/prefix.rs`), so on
+Windows set `WINEDROID_PREFIX` explicitly when `HOME` is not defined:
+
+```sh
+WINEDROID_PREFIX=C:/winedroid/default ./target/release/winedroid app.apk
+```
+
+See [usage](docs/usage.md) for package management, display settings, headless
+runs, and profiling.
+
+## Build and test
+
+`scripts/validate.sh` is the canonical gate. It exports `WINEDROID_STRICT=1`,
+then runs `cargo fmt --check`, `cargo test --offline`, a release build, the
+benchmark smokes, and the golden journeys. It needs a POSIX shell: on Windows run
+it from Git Bash or MSYS2, because it derives `GOLDEN_PLATFORM` from `uname -s`.
+
+For a direct conformance run, set strict mode yourself:
+
+```sh
+WINEDROID_STRICT=1 cargo test --offline
+```
+
+`WINEDROID_STRICT` is read in `src/missing.rs` and must be exactly `1`. With it
+set, a missing primitive returns an error carrying `policy: strict` instead of a
+diagnostic substitute (`src/dex_run/missing_support.rs`).
+
+The macOS arm64 target can be added and type-checked from a non-macOS host:
+
+```sh
+rustup target add aarch64-apple-darwin
+cargo check --target aarch64-apple-darwin
+```
+
+`cargo check` type-checks without linking. Linking a macOS binary still needs a
+macOS host.
 
 ## Run in your browser
 
@@ -74,6 +139,12 @@ Read the [architecture](docs/architecture.md) and [contributor instructions](AGE
 before changing runtime behavior. Compatibility fixes should implement Android
 primitives that benefit other apps too. The validation gate is
 `scripts/validate.sh`; benchmark APK setup is described in `AGENTS.md`.
+
+The gate replays the checked-in journeys in `tests/journeys/` and exact-diffs
+every UI dump against `tests/goldens/<package>/<journey>/`. A checkpoint that
+differs per host gets an override under `tests/goldens/<package>/<journey>/<platform>/`,
+where `<platform>` is `macos`, `windows`, or `linux` as derived from `uname -s`.
+See [usage](docs/usage.md#validation-and-goldens) for the override rules.
 
 ## License
 

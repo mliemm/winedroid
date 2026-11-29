@@ -4148,6 +4148,9 @@ pub(super) fn host_default_zone_id() -> String {
             return zone.to_owned();
         }
     }
+    if let Some(zone) = crate::host_system::time_zone_id() {
+        return zone;
+    }
 
     "UTC".to_owned()
 }

@@ -1,12 +1,9 @@
-use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use super::super::bridge::CallContext;
 use super::super::call_assign::CallBuilder;
 use super::abi_types::{PROP_INFO_HEADER, PROP_NAME_MAX, PROP_VALUE_MAX};
-use super::device_profile as profile;
 use super::export::{data_in_libc, in_libc};
 use super::guest_mem::{
     cstr_bytes, optional_cstr, read_value, write_bytes, write_cstr_truncated, write_value,
@@ -19,23 +16,7 @@ const LONG_OFFSET_FIELD: usize = 60;
 const SET_DENIED: u32 = 0x14;
 const LOG_WARN: i32 = 5;
 
-struct Property {
-    info: usize,
-    value: Vec<u8>,
-}
-
-struct Store {
-    properties: BTreeMap<Vec<u8>, Property>,
-}
-
-static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 static AREA_SERIAL: AtomicU32 = AtomicU32::new(0);
-
-fn tokens(name: &[u8]) -> Vec<(usize, Vec<u8>)> {
-    name.split(|byte| *byte == b'.')
-        .map(|token| (token.len(), token.to_vec()))
-        .collect()
-}
 
 fn allocate(name: &[u8], value: &[u8]) -> usize {
     // cite: bionic prop_info.h#prop_info
@@ -59,99 +40,48 @@ fn allocate(name: &[u8], value: &[u8]) -> usize {
     info
 }
 
-fn host_zone_id() -> Option<String> {
-    let target = std::fs::read_link("/etc/localtime").ok()?;
-    let text = target.to_string_lossy().into_owned();
-    text.split_once("zoneinfo/")
-        .map(|(_, zone)| zone.to_string())
-}
-
-fn seed(store: &mut Store) {
-    let mut entries: Vec<(&str, String)> = vec![
-        ("ro.build.version.sdk", profile::SDK.into()),
-        ("ro.build.version.release", profile::RELEASE.into()),
-        ("ro.build.version.codename", profile::CODENAME.into()),
-        ("ro.build.fingerprint", profile::FINGERPRINT.into()),
-        ("ro.build.display.id", profile::DISPLAY_ID.into()),
-        ("ro.product.brand", profile::BRAND.into()),
-        ("ro.product.manufacturer", profile::MANUFACTURER.into()),
-        ("ro.product.model", profile::MODEL.into()),
-        ("ro.product.device", profile::DEVICE.into()),
-        ("ro.product.name", profile::PRODUCT.into()),
-        ("ro.product.board", profile::BOARD.into()),
-        ("ro.hardware", profile::HARDWARE.into()),
-        ("ro.product.cpu.abi", profile::CPU_ABI.into()),
-        ("ro.product.cpu.abilist", profile::CPU_ABI.into()),
-        ("dalvik.vm.heapsize", "512m".into()),
-        ("dalvik.vm.heapgrowthlimit", "256m".into()),
-    ];
-    if let Some(zone) = host_zone_id() {
-        entries.push(("persist.sys.timezone", zone));
+fn address(name: &[u8]) -> usize {
+    if let Some(info) = crate::property_store::info(name) {
+        return info;
     }
-    for (name, value) in entries {
-        add(store, name.as_bytes(), value.as_bytes());
-    }
-}
-
-fn add(store: &mut Store, name: &[u8], value: &[u8]) {
-    let info = allocate(name, value);
-    store.properties.insert(
-        name.to_vec(),
-        Property {
-            info,
-            value: value.to_vec(),
-        },
-    );
+    let Some(value) = crate::property_store::value_of_name(name) else {
+        return 0;
+    };
+    let info = allocate(name, &value);
+    crate::property_store::set_info(name, info);
     AREA_SERIAL.fetch_add(1, Ordering::SeqCst);
+    info
 }
 
-fn store() -> &'static Mutex<Store> {
-    STORE.get_or_init(|| {
-        let mut store = Store {
-            properties: BTreeMap::new(),
-        };
-        seed(&mut store);
-        Mutex::new(store)
-    })
+fn add(name: &[u8], value: &[u8]) {
+    crate::property_store::insert(name, value);
+    let info = allocate(name, value);
+    crate::property_store::set_info(name, info);
+    AREA_SERIAL.fetch_add(1, Ordering::SeqCst);
 }
 
 #[cfg(test)]
 pub fn set_for_test(name: &str, value: Option<&str>) {
-    let mut store = store().lock().expect("property store");
     match value {
-        Some(value) => add(&mut store, name.as_bytes(), value.as_bytes()),
-        None => {
-            store.properties.remove(name.as_bytes());
-        }
+        Some(value) => add(name.as_bytes(), value.as_bytes()),
+        None => crate::property_store::remove(name.as_bytes()),
     }
 }
 
 pub fn get(name: &str) -> Option<String> {
-    let store = store().lock().expect("property store");
-    store
-        .properties
-        .get(name.as_bytes())
-        .map(|property| String::from_utf8_lossy(&property.value).into_owned())
+    crate::property_store::get(name)
 }
 
 fn find(name: &[u8]) -> usize {
     // cite: bionic prop_area.cpp#find_property
-    store()
-        .lock()
-        .expect("property store")
-        .properties
-        .get(name)
-        .map_or(0, |property| property.info)
+    address(name)
 }
 
 fn ordered() -> Vec<(usize, Vec<u8>)> {
     // cite: bionic prop_area.cpp#foreach_property
-    let store = store().lock().expect("property store");
-    let mut listing: Vec<(&Vec<u8>, &Property)> = store.properties.iter().collect();
-    listing.sort_by_key(|(name, _)| tokens(name));
-    listing
+    crate::property_store::ordered()
         .into_iter()
-        .map(|(name, property)| (property.info, name.clone()))
+        .map(|(_, name)| (address(&name), name))
         .collect()
 }
 
@@ -163,12 +93,7 @@ pub fn ordered_names() -> Vec<String> {
 }
 
 fn value_of(info: usize) -> Option<Vec<u8>> {
-    let store = store().lock().expect("property store");
-    store
-        .properties
-        .values()
-        .find(|property| property.info == info)
-        .map(|property| property.value.clone())
+    crate::property_store::value_of(info)
 }
 
 fn read_into(info: usize, name_buffer: usize, value_buffer: usize) -> u32 {

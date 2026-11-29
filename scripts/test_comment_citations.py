@@ -311,6 +311,18 @@ def test_repository_file_selection_and_data_exemptions(work: Path, reference: Pa
     )
 
 
+def test_git_metadata_comments(work: Path, reference: Path) -> None:
+    write(work / "clean" / ".gitattributes", "tests/fixtures/** -text\n")
+    violations, _ = checker.scan_paths([work / "clean"], reference)
+    require(not violations, f"clean git attributes failed: {reasons(violations)}")
+    write(work / "commented" / ".gitattributes", "# narration\ntests/fixtures/** -text\n")
+    violations, _ = checker.scan_paths([work / "commented"], reference)
+    require(
+        reasons(violations) == [".gitattributes comments are not allowed"],
+        f"git attributes comment passed: {reasons(violations)}",
+    )
+
+
 def test_unknown_file_type(work: Path, reference: Path) -> None:
     write(work / "src" / "unchecked.kt", "// hidden\n")
     violations, _ = checker.scan_paths([work / "src"], reference)
@@ -367,6 +379,7 @@ def main() -> None:
         test_javascript_comments_and_literals(root / "javascript", reference)
         test_css_block_comments_and_strings(root / "css", reference)
         test_repository_file_selection_and_data_exemptions(root / "repository", reference)
+        test_git_metadata_comments(root / "git-metadata", reference)
         test_unknown_file_type(root / "unknown", reference)
         test_c_sources_and_shared_objects(root / "c-sources", reference)
     test_failure_guidance()

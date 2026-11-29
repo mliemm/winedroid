@@ -7,7 +7,7 @@ pub mod civil;
 pub mod clocks;
 pub mod ctype;
 pub mod current_thread;
-pub use crate::device_profile;
+pub(crate) use crate::device_profile;
 pub mod dl;
 pub mod doorbell;
 pub mod env;

@@ -18,3 +18,18 @@ pub const HOST_NAME: &str = "localhost";
 pub const DOMAIN_NAME: &str = "localdomain";
 pub const APP_UID: u32 = 10000;
 pub const APP_GID: u32 = 10000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_follows_the_android_build_fingerprint_layout() {
+        let parts: Vec<&str> = FINGERPRINT.split('/').collect();
+        assert_eq!(parts.len(), 6);
+        assert_eq!(parts[0], BRAND);
+        assert_eq!(parts[1], PRODUCT);
+        assert_eq!(parts[2], format!("{DEVICE}:{RELEASE}"));
+        assert_eq!(parts[5], "release-keys");
+    }
+}
