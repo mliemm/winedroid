@@ -179,23 +179,25 @@ extern "C" {
 }
 
 pub fn host_protection_of(address: usize) -> i32 {
-    const VM_REGION_BASIC_INFO_64: i32 = 9;
     let mut at = address as u64;
-    let (mut size, mut info, mut count, mut object) = (0u64, [0i32; 9], 9u32, 0u32);
+    let mut size = 0u64;
+    let mut info = super::signal_frame::RegionBasicInfo64::default();
+    let mut count = super::signal_frame::region_basic_info_count();
+    let mut object = 0u32;
     let status = unsafe {
         mach_vm_region(
             super::mach_task::current(),
             &mut at,
             &mut size,
-            VM_REGION_BASIC_INFO_64,
-            info.as_mut_ptr(),
+            super::signal_frame::REGION_BASIC_INFO_64,
+            (&mut info as *mut super::signal_frame::RegionBasicInfo64).cast(),
             &mut count,
             &mut object,
         )
     };
     assert_eq!(status, 0, "mach_vm_region({address:#x})");
     assert!(at as usize <= address, "{address:#x} is not mapped");
-    info[0]
+    info.protection
 }
 
 fn run_child_work(work: impl FnOnce()) {
@@ -271,16 +273,18 @@ pub fn child_exit_code(work: impl FnOnce()) -> Option<i32> {
 }
 
 pub fn is_mapped(address: usize) -> bool {
-    const VM_REGION_BASIC_INFO_64: i32 = 9;
     let mut at = address as u64;
-    let (mut size, mut info, mut count, mut object) = (0u64, [0i32; 9], 9u32, 0u32);
+    let mut size = 0u64;
+    let mut info = super::signal_frame::RegionBasicInfo64::default();
+    let mut count = super::signal_frame::region_basic_info_count();
+    let mut object = 0u32;
     let status = unsafe {
         mach_vm_region(
             super::mach_task::current(),
             &mut at,
             &mut size,
-            VM_REGION_BASIC_INFO_64,
-            info.as_mut_ptr(),
+            super::signal_frame::REGION_BASIC_INFO_64,
+            (&mut info as *mut super::signal_frame::RegionBasicInfo64).cast(),
             &mut count,
             &mut object,
         )

@@ -2,6 +2,8 @@ use std::ffi::CString;
 
 use super::sysinfo::sysctl_u64;
 
+pub use crate::host_system::MemoryStats;
+
 pub const TICKS_PER_SECOND: u64 = 100;
 
 #[derive(Default, Clone, Copy)]
@@ -61,72 +63,13 @@ pub fn task() -> TaskStats {
     stats
 }
 
-#[derive(Default, Clone, Copy)]
-pub struct MemoryStats {
-    pub vm_stats_available: bool,
-    pub total: u64,
-    pub free: u64,
-    pub available: u64,
-    pub cached: u64,
-    pub active: u64,
-    pub inactive: u64,
-    pub anonymous: u64,
-    pub swap_total: u64,
-    pub swap_free: u64,
-}
-
 extern "C" {
     fn mach_host_self() -> libc::mach_port_t;
     fn mach_task_self() -> libc::mach_port_t;
 }
 
 pub fn memory() -> MemoryStats {
-    let page = sysctl_u64("hw.pagesize").unwrap_or(16384);
-    let mut stats = MemoryStats {
-        total: sysctl_u64("hw.memsize").unwrap_or(0),
-        ..MemoryStats::default()
-    };
-    let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
-    let mut count = (std::mem::size_of::<libc::vm_statistics64>()
-        / std::mem::size_of::<libc::integer_t>())
-        as libc::mach_msg_type_number_t;
-    let status = unsafe {
-        libc::host_statistics64(
-            mach_host_self(),
-            libc::HOST_VM_INFO64,
-            &mut vm as *mut _ as *mut libc::integer_t,
-            &mut count,
-        )
-    };
-    if status == 0 {
-        stats.vm_stats_available = true;
-        stats.free = u64::from(vm.free_count.saturating_sub(vm.speculative_count)) * page;
-        let used = u64::from(vm.internal_page_count.saturating_sub(vm.purgeable_count))
-            + u64::from(vm.wire_count)
-            + u64::from(vm.compressor_page_count);
-        stats.available = stats.total.saturating_sub(used * page);
-        stats.cached = u64::from(vm.external_page_count) * page;
-        stats.active = u64::from(vm.active_count) * page;
-        stats.inactive = u64::from(vm.inactive_count) * page;
-        stats.anonymous = u64::from(vm.internal_page_count) * page;
-    }
-    let mut swap: libc::xsw_usage = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::xsw_usage>();
-    let name = CString::new("vm.swapusage").expect("no nul");
-    if unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            &mut swap as *mut _ as *mut libc::c_void,
-            &mut length,
-            std::ptr::null_mut(),
-            0,
-        )
-    } == 0
-    {
-        stats.swap_total = swap.xsu_total;
-        stats.swap_free = swap.xsu_avail;
-    }
-    stats
+    crate::host_system::memory()
 }
 
 pub fn boot_seconds() -> i64 {

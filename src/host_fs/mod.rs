@@ -1,6 +1,11 @@
 use std::ffi::CStr;
 use std::io;
 
+#[cfg(not(any(unix, windows)))]
+compile_error!(
+    "host_fs has no directory-handle backend for this target: only unix and windows are implemented"
+);
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -62,6 +67,7 @@ pub enum RenameMode {
 pub struct OpenFlags(u32);
 
 impl OpenFlags {
+    pub const NONE: Self = Self(0);
     pub const READ: Self = Self(1 << 0);
     pub const WRITE: Self = Self(1 << 1);
     pub const CREATE: Self = Self(1 << 2);

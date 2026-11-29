@@ -58,6 +58,7 @@ echo "validate: cargo fmt --check"
 cargo fmt --check || fail "cargo fmt --check reported unformatted code"
 
 echo "validate: browser page display smoke"
+command -v node >/dev/null 2>&1 || fail "node is required for the browser page display smoke and is not on PATH"
 node --check web/app.js || fail "web/app.js has invalid JavaScript syntax"
 node --check web/library_winedroid.js || fail "web/library_winedroid.js has invalid JavaScript syntax"
 node --check scripts/test_web_runtime.mjs || fail "scripts/test_web_runtime.mjs has invalid JavaScript syntax"

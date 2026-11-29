@@ -198,9 +198,9 @@ impl DexProgram {
             && method.name == "threadCpuTimeNanos"
             && method.proto.descriptor_is("()J")
         {
-            let value = crate::host_system::thread_cpu_nanos().unwrap_or(0);
+            let value = debug_thread_cpu_time_nanos(crate::host_system::thread_cpu_nanos());
 
-            return Some(DexExecutionResult::Value(DexValue::Long(value as i64)));
+            return Some(DexExecutionResult::Value(DexValue::Long(value)));
         }
 
         if method.class_descriptor == "Landroid/os/Trace;"
@@ -4753,6 +4753,23 @@ fn file_observer_field(type_descriptor: &str, name: &str) -> DexFieldId {
     }
 }
 
+// cite: frameworks-base Debug.java#threadCpuTimeNanos
+fn debug_thread_cpu_time_nanos(host_nanos: Option<u64>) -> i64 {
+    let Some(nanos) = host_nanos else {
+        let primitive = "Debug.threadCpuTimeNanos";
+        crate::missing::record(
+            primitive,
+            &format!(
+                "FIXME: Debug.threadCpuTimeNanos cannot read the host thread CPU clock\nnext missing primitive: {primitive}"
+            ),
+        );
+
+        return -1;
+    };
+
+    i64::try_from(nanos).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4996,5 +5013,22 @@ mod tests {
             parse_color(&program, text("")),
             "Ljava/lang/StringIndexOutOfBoundsException;",
         );
+    }
+
+    // cite: frameworks-base Debug.java#threadCpuTimeNanos
+    #[test]
+    fn debug_thread_cpu_time_nanos_reports_an_unavailable_host_clock_as_minus_one() {
+        assert_eq!(debug_thread_cpu_time_nanos(Some(0)), 0);
+        assert_eq!(
+            debug_thread_cpu_time_nanos(Some(1_234_567_890)),
+            1_234_567_890
+        );
+        assert_eq!(debug_thread_cpu_time_nanos(None), -1);
+        assert!(crate::missing::recorded_entries().iter().any(|entry| {
+            entry.primitive == "Debug.threadCpuTimeNanos"
+                && entry
+                    .first_detail
+                    .contains("next missing primitive: Debug.threadCpuTimeNanos")
+        }));
     }
 }

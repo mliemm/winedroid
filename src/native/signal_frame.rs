@@ -82,16 +82,38 @@ pub fn redirect(context: usize, pc: u64, sp: u64) {
     write_value::<u64>(mcontext(context) + DARWIN_SP, sp);
 }
 
+pub(super) const REGION_BASIC_INFO_64: i32 = 9;
+
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct RegionBasicInfo64 {
+    pub(super) protection: i32,
+    max_protection: i32,
+    inheritance: u32,
+    shared: u32,
+    reserved: u32,
+    offset: u64,
+    behavior: i32,
+    wired: u16,
+}
+
+pub(super) fn region_basic_info_count() -> u32 {
+    (std::mem::size_of::<RegionBasicInfo64>() / std::mem::size_of::<i32>()) as u32
+}
+
 fn address_is_mapped(address: u64) -> bool {
     let mut at = address;
-    let (mut size, mut info, mut count, mut object) = (0u64, [0i32; 9], 9u32, 0u32);
+    let mut size = 0u64;
+    let mut info = RegionBasicInfo64::default();
+    let mut count = region_basic_info_count();
+    let mut object = 0u32;
     let status = unsafe {
         mach_vm_region(
             super::mach_task::current(),
             &mut at,
             &mut size,
-            9,
-            info.as_mut_ptr(),
+            REGION_BASIC_INFO_64,
+            (&mut info as *mut RegionBasicInfo64).cast(),
             &mut count,
             &mut object,
         )
@@ -103,19 +125,22 @@ const VM_PROT_WRITE: i32 = 2;
 
 fn writable_region(address: u64) -> Option<(u64, u64)> {
     let mut at = address;
-    let (mut size, mut info, mut count, mut object) = (0u64, [0i32; 9], 9u32, 0u32);
+    let mut size = 0u64;
+    let mut info = RegionBasicInfo64::default();
+    let mut count = region_basic_info_count();
+    let mut object = 0u32;
     let status = unsafe {
         mach_vm_region(
             super::mach_task::current(),
             &mut at,
             &mut size,
-            9,
-            info.as_mut_ptr(),
+            REGION_BASIC_INFO_64,
+            (&mut info as *mut RegionBasicInfo64).cast(),
             &mut count,
             &mut object,
         )
     };
-    if status != 0 || at > address || info[0] & VM_PROT_WRITE == 0 {
+    if status != 0 || at > address || info.protection & VM_PROT_WRITE == 0 {
         return None;
     }
     Some((at, at + size))
@@ -443,5 +468,12 @@ mod tests {
 
         assert!(frame_is_writable(base));
         assert!(!frame_is_writable(1));
+    }
+
+    // cite: bionic mach/vm_region.h#vm_region_basic_info_64, VM_REGION_BASIC_INFO_COUNT_64
+    #[test]
+    fn region_basic_info_count_matches_the_kernel_struct() {
+        assert_eq!(std::mem::size_of::<RegionBasicInfo64>(), 40);
+        assert_eq!(region_basic_info_count(), 10);
     }
 }

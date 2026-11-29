@@ -10,28 +10,29 @@ use std::sync::Arc;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileRenameInformationEx, NtCreateFile, NtSetInformationFile, FILE_CREATE, FILE_DIRECTORY_FILE,
-    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE,
-    FILE_SYNCHRONOUS_IO_NONALERT,
+    FileFsFullSizeInformation as FileFsFullSizeInformationClass, FileRenameInformationEx,
+    NtCreateFile, NtQueryVolumeInformationFile, NtSetInformationFile, FILE_CREATE,
+    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_OVERWRITE, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
+    RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, STATUS_LOCK_NOT_GRANTED, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileBasicInfo, FileCaseSensitiveInfo, FileDispositionInfo, FileDispositionInfoEx,
-    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FlushFileBuffers, GetDiskFreeSpaceExW,
-    GetDiskFreeSpaceW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, LockFileEx, SetFileInformationByHandle, UnlockFileEx,
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_WRITE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
-    SYNCHRONIZE, VOLUME_NAME_DOS,
+    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FlushFileBuffers,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    LockFileEx, SetFileInformationByHandle, UnlockFileEx, BY_HANDLE_FILE_INFORMATION, DELETE,
+    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING, SYNCHRONIZE,
+    VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
@@ -53,6 +54,18 @@ const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
 const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0008;
 const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
+const VERBATIM_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+const VERBATIM_UNC_PREFIX: &[u16] = &[
+    b'\\' as u16,
+    b'\\' as u16,
+    b'?' as u16,
+    b'\\' as u16,
+    b'U' as u16,
+    b'N' as u16,
+    b'C' as u16,
+    b'\\' as u16,
+];
+const UNC_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16];
 const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 const DIRECTORY_FLUSH_ACCESS: u32 = FILE_LIST_DIRECTORY
     | FILE_ADD_FILE
@@ -61,6 +74,16 @@ const DIRECTORY_FLUSH_ACCESS: u32 = FILE_LIST_DIRECTORY
     | FILE_READ_ATTRIBUTES;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DIRECTORY_BUFFER_BYTES: usize = 64 * 1024;
+
+#[repr(C)]
+#[derive(Default)]
+struct FileFsFullSizeInformation {
+    total_allocation_units: i64,
+    caller_available_allocation_units: i64,
+    actual_available_allocation_units: i64,
+    sectors_per_allocation_unit: u32,
+    bytes_per_sector: u32,
+}
 
 pub struct Dir {
     handle: Arc<OwnedHandle>,
@@ -113,7 +136,14 @@ impl Drop for MappedRegion {
 }
 
 pub fn lock_is_busy(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+    error.kind() == io::ErrorKind::WouldBlock || is_lock_conflict(error)
+}
+
+fn is_lock_conflict(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_LOCK_VIOLATION) | Some(STATUS_LOCK_NOT_GRANTED)
+    )
 }
 
 pub fn map_granularity() -> usize {
@@ -473,32 +503,22 @@ impl Dir {
     }
 
     pub fn volume_stats(&self) -> io::Result<VolumeStats> {
-        let wide = wide_path(&self.path)?;
-        let mut available: u64 = 0;
-        let mut total: u64 = 0;
-        let mut free: u64 = 0;
-        let result =
-            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
-        if result == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut sectors_per_cluster: u32 = 0;
-        let mut bytes_per_sector: u32 = 0;
-        let mut free_clusters: u32 = 0;
-        let mut total_clusters: u32 = 0;
-        let result = unsafe {
-            GetDiskFreeSpaceW(
-                wide.as_ptr(),
-                &mut sectors_per_cluster,
-                &mut bytes_per_sector,
-                &mut free_clusters,
-                &mut total_clusters,
+        let mut info = FileFsFullSizeInformation::default();
+        let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            NtQueryVolumeInformationFile(
+                self.raw() as HANDLE,
+                &mut status_block,
+                (&mut info as *mut FileFsFullSizeInformation).cast(),
+                std::mem::size_of::<FileFsFullSizeInformation>() as u32,
+                FileFsFullSizeInformationClass,
             )
         };
-        if result == 0 {
-            return Err(io::Error::last_os_error());
+        if status < 0 {
+            return Err(nt_error(status));
         }
-        let block_size = u64::from(sectors_per_cluster).saturating_mul(u64::from(bytes_per_sector));
+        let block_size = u64::from(info.sectors_per_allocation_unit)
+            .saturating_mul(u64::from(info.bytes_per_sector));
         if block_size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -507,28 +527,20 @@ impl Dir {
         }
         Ok(VolumeStats {
             block_size,
-            total_blocks: total / block_size,
-            free_blocks: free / block_size,
-            available_blocks: available / block_size,
+            total_blocks: info.total_allocation_units.max(0) as u64,
+            free_blocks: info.actual_available_allocation_units.max(0) as u64,
+            available_blocks: info.caller_available_allocation_units.max(0) as u64,
         })
     }
 
     pub fn sync(&self) -> io::Result<()> {
-        let wide = wide_path(&self.path)?;
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                DIRECTORY_FLUSH_ACCESS,
-                SHARE_ALL,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
+        let handle = nt_open(
+            self.raw(),
+            c"",
+            DIRECTORY_FLUSH_ACCESS,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
         let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
         let result = unsafe { FlushFileBuffers(handle.as_raw_handle() as HANDLE) };
         if result == 0 {
@@ -622,15 +634,22 @@ impl FileHandle {
     }
 
     pub fn query_lock(&self, offset: u64, length: u64) -> io::Result<LockKind> {
-        if self.lock_range(offset, length, true).is_ok() {
-            self.unlock(offset, length)?;
-            return Ok(LockKind::Unlock);
+        match self.lock_range(offset, length, true) {
+            Ok(()) => {
+                self.unlock(offset, length)?;
+                return Ok(LockKind::Unlock);
+            }
+            Err(error) if is_lock_conflict(&error) => {}
+            Err(error) => return Err(error),
         }
-        if self.lock_range(offset, length, false).is_ok() {
-            self.unlock(offset, length)?;
-            return Ok(LockKind::Shared);
+        match self.lock_range(offset, length, false) {
+            Ok(()) => {
+                self.unlock(offset, length)?;
+                Ok(LockKind::Shared)
+            }
+            Err(error) if is_lock_conflict(&error) => Ok(LockKind::Exclusive),
+            Err(error) => Err(error),
         }
-        Ok(LockKind::Exclusive)
     }
 
     pub fn map_shared(&self, offset: u64, length: usize) -> io::Result<MappedRegion> {
@@ -786,13 +805,38 @@ fn wide_leaf(name: &CStr) -> io::Result<Vec<u16>> {
 }
 
 fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
+    let text: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if text.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path contains an interior NUL",
         ));
     }
+    let mut wide = if !path.is_absolute() {
+        text
+    } else {
+        let normalized: Vec<u16> = text
+            .iter()
+            .map(|unit| {
+                if *unit == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    *unit
+                }
+            })
+            .collect();
+        if normalized.starts_with(VERBATIM_PREFIX) {
+            normalized
+        } else if normalized.starts_with(UNC_PREFIX) {
+            let mut prefixed = VERBATIM_UNC_PREFIX.to_vec();
+            prefixed.extend_from_slice(&normalized[UNC_PREFIX.len()..]);
+            prefixed
+        } else {
+            let mut prefixed = VERBATIM_PREFIX.to_vec();
+            prefixed.extend_from_slice(&normalized);
+            prefixed
+        }
+    };
     wide.push(0);
     Ok(wide)
 }
@@ -843,8 +887,10 @@ fn attributes_of(handle: RawHandle) -> io::Result<u32> {
 fn stat_of(handle: RawHandle) -> io::Result<Stat> {
     let info = information(handle)?;
     let kind = if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        record_file_kind_other_missing();
         FileKind::Symlink
     } else if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        record_directory_stat_size_missing();
         FileKind::Directory
     } else {
         FileKind::File
@@ -957,5 +1003,27 @@ fn record_relock_limitation() {
     crate::missing::record(
         "atomic byte-range lock type change",
         "FIXME: host_fs::FileHandle::relock releases the range before reacquiring it because LockFileEx cannot change a byte-range lock type in one call\nhost: windows\nnext missing primitive: atomic byte-range lock type change",
+    );
+}
+
+fn record_directory_stat_size_missing() {
+    static RECORDED: AtomicBool = AtomicBool::new(false);
+    if RECORDED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::missing::record(
+        "directory stat size",
+        "FIXME: host_fs::Stat::len is 0 for a Windows directory because GetFileInformationByHandle reports no size for a directory, while a Unix directory reports its directory block size\nhost: windows\nnext missing primitive: directory stat size",
+    );
+}
+
+fn record_file_kind_other_missing() {
+    static RECORDED: AtomicBool = AtomicBool::new(false);
+    if RECORDED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::missing::record(
+        "file kind other",
+        "FIXME: host_fs::Stat::kind reports FileKind::Symlink for every Windows reparse point, so a reparse type that is not a link can never be reported as FileKind::Other the way a Unix FIFO, socket, or device is\nhost: windows\nnext missing primitive: file kind other",
     );
 }

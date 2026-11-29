@@ -2454,10 +2454,14 @@ fn builtin_debug_thread_cpu_time_is_non_negative() {
         },
     };
 
-    assert!(matches!(
+    let expected = match crate::host_system::thread_cpu_nanos() {
+        Some(nanos) => i64::try_from(nanos).unwrap_or(i64::MAX),
+        None => -1,
+    };
+    assert_eq!(
         program.invoke_builtin_method(&method, None),
-        Some(DexExecutionResult::Value(DexValue::Long(value))) if value >= 0
-    ));
+        Some(DexExecutionResult::Value(DexValue::Long(expected)))
+    );
 }
 
 // cite: frameworks-base ActivityManager.java#RunningAppProcessInfo

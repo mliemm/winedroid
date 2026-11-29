@@ -880,3 +880,154 @@ fn unlink_child_reports_not_found_for_a_missing_leaf() {
         io::ErrorKind::NotFound
     );
 }
+
+#[test]
+fn directory_sync_and_volume_stats_use_the_held_handle_after_a_rename() {
+    let fixture = Fixture::new("directory_rename_handle");
+    fs::create_dir(fixture.path("directory")).unwrap();
+    let root = fixture.dir();
+    let directory = root.open_child(&leaf("directory")).unwrap();
+
+    root.rename_child(
+        &leaf("directory"),
+        &root,
+        &leaf("renamed"),
+        RenameMode::NoReplace,
+    )
+    .unwrap();
+
+    directory.sync().unwrap();
+    let stats = directory.volume_stats().unwrap();
+
+    assert!(stats.block_size > 0);
+    assert!(stats.total_blocks > 0);
+    assert!(stats.free_blocks <= stats.total_blocks);
+    assert!(stats.available_blocks <= stats.total_blocks);
+}
+
+#[cfg(windows)]
+#[test]
+fn query_lock_reports_the_probe_error_instead_of_claiming_an_exclusive_lock() {
+    let fixture = Fixture::new("query_lock_error");
+    fs::write(fixture.path("locked"), b"locked").unwrap();
+    let root = fixture.dir();
+    let handle = root
+        .open_child_file(&leaf("locked"), OpenFlags::NONE)
+        .unwrap();
+
+    let error = handle.query_lock(0, 1).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!lock_is_busy(&error));
+}
+
+#[test]
+fn stat_len_of_a_directory_reports_the_host_value_and_records_the_windows_gap() {
+    let fixture = Fixture::new("stat_directory_len");
+    fs::create_dir(fixture.path("directory")).unwrap();
+    let root = fixture.dir();
+
+    let stat = root.stat_child(&leaf("directory")).unwrap();
+    let host = fs::metadata(fixture.path("directory")).unwrap();
+
+    assert_eq!(stat.len, host.len());
+    #[cfg(windows)]
+    {
+        assert_eq!(stat.len, 0);
+        assert!(
+            crate::missing::recorded_entries()
+                .iter()
+                .any(|entry| entry.primitive == "directory stat size"),
+            "GetFileInformationByHandle reports no size for a Windows directory, so the missing primitive must be recorded instead of faking a Unix block size"
+        );
+    }
+    #[cfg(unix)]
+    assert!(stat.len > 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn file_kind_other_is_unreachable_on_windows_and_the_gap_is_recorded() {
+    use std::os::windows::process::CommandExt;
+
+    let fixture = Fixture::new("file_kind_other");
+    fs::create_dir(fixture.path("target")).unwrap();
+    let link = fixture.path("link");
+    let output = std::process::Command::new("cmd")
+        .arg("/c")
+        .raw_arg(format!(
+            "mklink /J \"{}\" \"{}\"",
+            link.display(),
+            fixture.path("target").display()
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "junction creation failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = fixture.dir();
+
+    let stat = root.stat_child(&leaf("link")).unwrap();
+
+    assert_eq!(stat.kind, FileKind::Symlink);
+    assert!(
+        crate::missing::recorded_entries()
+            .iter()
+            .any(|entry| entry.primitive == "file kind other"),
+        "a Windows reparse point is always reported as FileKind::Symlink, so the missing FileKind::Other mapping must be recorded"
+    );
+    fs::remove_dir(&link).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn open_ambient_reaches_a_directory_whose_name_win32_would_rewrite() {
+    let fixture = Fixture::new("ambient_verbatim");
+    let root = fixture.dir();
+    root.mkdir_child(&leaf("shadow")).unwrap();
+    root.mkdir_child(&leaf("shadow.")).unwrap();
+    let plain = root.open_child(&leaf("shadow")).unwrap();
+    let dotted = root.open_child(&leaf("shadow.")).unwrap();
+    assert_ne!(plain.identity().unwrap(), dotted.identity().unwrap());
+
+    let reopened = Dir::open_ambient(&fixture.path("shadow.")).unwrap();
+
+    assert_eq!(reopened.identity().unwrap(), dotted.identity().unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn open_ambient_reaches_a_directory_named_like_a_dos_device() {
+    let fixture = Fixture::new("ambient_device_name");
+    let root = fixture.dir();
+    root.mkdir_child(&leaf("NUL")).unwrap();
+
+    let reopened = Dir::open_ambient(&fixture.path("NUL")).unwrap();
+
+    assert_eq!(
+        reopened.identity().unwrap(),
+        root.open_child(&leaf("NUL")).unwrap().identity().unwrap()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn open_ambient_accepts_a_path_that_mixes_both_separators() {
+    let fixture = Fixture::new("ambient_mixed_separators");
+    let root = fixture.dir();
+    root.mkdir_child(&leaf("nested")).unwrap();
+    let mixed = PathBuf::from(format!("{}/nested", fixture.root.display()));
+
+    let reopened = Dir::open_ambient(&mixed).unwrap();
+
+    assert_eq!(
+        reopened.identity().unwrap(),
+        root.open_child(&leaf("nested"))
+            .unwrap()
+            .identity()
+            .unwrap()
+    );
+}
