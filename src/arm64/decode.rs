@@ -583,7 +583,7 @@ pub fn decode(word: u32) -> Option<Instruction> {
         0b1010 | 0b1011 => decode_branch_system(word),
         0b0100 | 0b0110 | 0b1100 | 0b1110 => decode_load_store(word),
         0b0101 | 0b1101 => decode_data_processing_register(word),
-        0b0111 | 0b1111 => decode_simd_fp(word),
+        0b1111 => decode_simd_fp(word),
         _ => None,
     }
 }
@@ -811,6 +811,9 @@ fn decode_branch_register(word: u32) -> Option<Instruction> {
     })
 }
 
+// cite: armarm LDRSB_imm#SignExtend, LDRSH_imm#SignExtend, LDRSW_imm#SignExtend, PRFM_imm#Prefetch
+// cite: armarm LDRSB_unsigned#SignExtend, LDRSH_unsigned#SignExtend, LDRSW_unsigned#SignExtend
+// cite: armarm LDRSB_reg#SignExtend, LDRSH_reg#SignExtend, LDRSW_reg#SignExtend, PRFM_reg#Prefetch
 fn register_access(size: u32, vector: bool, opc: u32) -> Option<(u8, bool)> {
     let size = size as u8;
     match (vector, opc) {
@@ -818,6 +821,8 @@ fn register_access(size: u32, vector: bool, opc: u32) -> Option<(u8, bool)> {
         (_, 0b01) => Some((size, true)),
         (true, 0b10) if size == 0 => Some((4, false)),
         (true, 0b11) if size == 0 => Some((4, true)),
+        (false, 0b10) => Some((size, true)),
+        (false, 0b11) if size < 2 => Some((size, true)),
         _ => None,
     }
 }
@@ -1101,10 +1106,10 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
     let rn = reg(word, 5);
     let rm = reg(word, 16);
     if field(word, 14, 10) == 0b10000 {
-        // cite: armarm FMOV_scalar#FPMove, FABS_scalar#FPAbs, FNEG_scalar#FPNeg, FSQRT_scalar#FPSqrt
-        // cite: armarm FCVT_scalar#FPConvert, FRINTN_scalar#FPRoundInt, FRINTP_scalar#FPRoundInt
-        // cite: armarm FRINTM_scalar#FPRoundInt, FRINTZ_scalar#FPRoundInt, FRINTA_scalar#FPRoundInt
-        // cite: armarm FRINTX_scalar#FPRoundInt, FRINTI_scalar#FPRoundInt
+        // cite: armarm FMOV_scalar#Operation, FABS_scalar#Operation, FNEG_scalar#Operation
+        // cite: armarm FSQRT_scalar#FPSqrt, FCVT_scalar#FPConvert, FRINTN_scalar#FPRoundInt
+        // cite: armarm FRINTP_scalar#FPRoundInt, FRINTM_scalar#FPRoundInt, FRINTZ_scalar#FPRoundInt
+        // cite: armarm FRINTA_scalar#FPRoundInt, FRINTX_scalar#FPRoundInt, FRINTI_scalar#FPRoundInt
         let op = match field(word, 20, 15) {
             0b000000 => FpOneSourceOp::Fmov,
             0b000001 => FpOneSourceOp::Fabs,
@@ -1165,6 +1170,9 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
             if field(word, 15, 12) != 0b0010 || field(word, 2, 0) != 0 {
                 return None;
             }
+            if bit(word, 3) && rm != 0 {
+                return None;
+            }
             Some(Instruction::FloatingPointCompare {
                 precision,
                 signal: bit(word, 4),
@@ -1199,8 +1207,8 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
 }
 
 fn decode_fp_three_source(word: u32) -> Option<Instruction> {
-    // cite: armarm FMADD_scalar#FPFusedMultiplyAdd, FMSUB_scalar#FPFusedMultiplyAdd
-    // cite: armarm FNMADD_scalar#FPFusedMultiplyAdd, FNMSUB_scalar#FPFusedMultiplyAdd
+    // cite: armarm FMADD_scalar#FPMulAdd, FMSUB_scalar#FPMulAdd
+    // cite: armarm FNMADD_scalar#FPMulAdd, FNMSUB_scalar#FPMulAdd
     let precision = fp_precision(field(word, 23, 22))?;
     let op = match (bit(word, 21), bit(word, 15)) {
         (false, false) => FpThreeSourceOp::Fmadd,
@@ -2017,6 +2025,199 @@ mod tests {
                 amount: 2
             }
         );
+    }
+
+    #[test]
+    fn decodes_ldrsb_x8_x24_post_index_1_from_libwmmt_text_unscaled() {
+        assert_eq!(
+            libwmmt(0x38801708),
+            Instruction::LoadStoreUnscaled {
+                size: 0,
+                vector: false,
+                load: true,
+                rt: 8,
+                rn: 24,
+                offset: 1,
+                mode: IndexMode::PostIndex
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsb_w9_x8_x9_from_libwmmt_text_register_offset() {
+        assert_eq!(
+            libwmmt(0x38e96909),
+            Instruction::LoadStoreRegisterOffset {
+                size: 0,
+                vector: false,
+                load: true,
+                rt: 9,
+                rn: 8,
+                rm: 9,
+                extend: Extend::Uxtx,
+                amount: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsb_w20_x0_from_libwmmt_text_unsigned_offset() {
+        assert_eq!(
+            libwmmt(0x39c00014),
+            Instruction::LoadStoreUnsignedOffset {
+                size: 0,
+                vector: false,
+                load: true,
+                rt: 20,
+                rn: 0,
+                offset: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsh_w16_x15_post_index_2_from_libwmmt_text_unscaled() {
+        assert_eq!(
+            libwmmt(0x78c025f0),
+            Instruction::LoadStoreUnscaled {
+                size: 1,
+                vector: false,
+                load: true,
+                rt: 16,
+                rn: 15,
+                offset: 2,
+                mode: IndexMode::PostIndex
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsh_w9_x22_x9_from_libwmmt_text_register_offset() {
+        assert_eq!(
+            libwmmt(0x78e96ac9),
+            Instruction::LoadStoreRegisterOffset {
+                size: 1,
+                vector: false,
+                load: true,
+                rt: 9,
+                rn: 22,
+                rm: 9,
+                extend: Extend::Uxtx,
+                amount: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsh_w27_x0_from_libwmmt_text_unsigned_offset() {
+        assert_eq!(
+            libwmmt(0x79c0001b),
+            Instruction::LoadStoreUnsignedOffset {
+                size: 1,
+                vector: false,
+                load: true,
+                rt: 27,
+                rn: 0,
+                offset: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsw_x0_x9_post_index_4_from_libwmmt_text_unscaled() {
+        assert_eq!(
+            libwmmt(0xb8804520),
+            Instruction::LoadStoreUnscaled {
+                size: 2,
+                vector: false,
+                load: true,
+                rt: 0,
+                rn: 9,
+                offset: 4,
+                mode: IndexMode::PostIndex
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsw_x26_x22_pre_index_8_from_libwmmt_text_unscaled() {
+        assert_eq!(
+            libwmmt(0xb8808eda),
+            Instruction::LoadStoreUnscaled {
+                size: 2,
+                vector: false,
+                load: true,
+                rt: 26,
+                rn: 22,
+                offset: 8,
+                mode: IndexMode::PreIndex
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsw_x11_x11_x9_from_libwmmt_text_register_offset() {
+        assert_eq!(
+            libwmmt(0xb8a9696b),
+            Instruction::LoadStoreRegisterOffset {
+                size: 2,
+                vector: false,
+                load: true,
+                rt: 11,
+                rn: 11,
+                rm: 9,
+                extend: Extend::Uxtx,
+                amount: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldrsw_x8_x19_0xcec_from_libwmmt_text_unsigned_offset() {
+        assert_eq!(
+            libwmmt(0xb98cee68),
+            Instruction::LoadStoreUnsignedOffset {
+                size: 2,
+                vector: false,
+                load: true,
+                rt: 8,
+                rn: 19,
+                offset: 0xcec
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_prfm_pldl1keep_x9_from_libwmmt_text_unsigned_offset() {
+        assert_eq!(
+            libwmmt(0xf9800120),
+            Instruction::LoadStoreUnsignedOffset {
+                size: 3,
+                vector: false,
+                load: true,
+                rt: 0,
+                rn: 9,
+                offset: 0
+            }
+        );
+    }
+
+    #[test]
+    fn unallocated_signed_load_and_vector_encodings_stay_undecoded_per_armarm() {
+        // cite: armarm LDRSB_imm#SignExtend, LDRSH_imm#SignExtend, LDRSW_imm#SignExtend
+        // cite: armarm LDR_unsigned#Mem, STR_unsigned#Mem
+        assert_eq!(decode(0xb8c00040), None);
+        assert_eq!(decode(0xf8c00040), None);
+        assert_eq!(decode(0xb9c00040), None);
+        assert_eq!(decode(0xf9c00040), None);
+        assert_eq!(decode(0xb8e36840), None);
+        assert_eq!(decode(0xf8e36840), None);
+        assert_eq!(decode(0x7d800040), None);
+        assert_eq!(decode(0x7dc00040), None);
+        assert_eq!(decode(0xbd800040), None);
+        assert_eq!(decode(0xbdc00040), None);
+        assert_eq!(decode(0xfd800040), None);
+        assert_eq!(decode(0xfdc00040), None);
     }
 
     #[test]

@@ -242,11 +242,10 @@ impl<'a> Interpreter<'a> {
         rt: u8,
         address: u64,
     ) -> Result<(), StopReason> {
-        let opc = if self.word & 0x3a00_0000 == 0x3800_0000 {
-            (self.word >> 22) & 0b11
-        } else {
-            u32::from(load)
-        };
+        // cite: armarm LDRSB_imm#SignExtend, LDRSH_imm#SignExtend, LDRSW_imm#SignExtend, PRFM_imm#Prefetch
+        // cite: armarm LDRSB_unsigned#SignExtend, LDRSH_unsigned#SignExtend, LDRSW_unsigned#SignExtend
+        // cite: armarm LDRSB_reg#SignExtend, LDRSH_reg#SignExtend, LDRSW_reg#SignExtend, PRFM_reg#Prefetch
+        let opc = (self.word >> 22) & 0b11;
         if !load && opc & 0b10 == 0 {
             return self.store(address, size, self.registers.read(rt));
         }
@@ -989,10 +988,10 @@ fn fp_two_source_f32(op: FpTwoSourceOp, n: f32, m: f32) -> f32 {
         FpTwoSourceOp::Fdiv => n / m,
         FpTwoSourceOp::Fadd => n + m,
         FpTwoSourceOp::Fsub => n - m,
-        FpTwoSourceOp::Fmax => n.max(m),
-        FpTwoSourceOp::Fmin => n.min(m),
-        FpTwoSourceOp::Fmaxnm => n.max(m),
-        FpTwoSourceOp::Fminnm => n.min(m),
+        FpTwoSourceOp::Fmax => fp_max(f64::from(n), f64::from(m)) as f32,
+        FpTwoSourceOp::Fmin => fp_min(f64::from(n), f64::from(m)) as f32,
+        FpTwoSourceOp::Fmaxnm => fp_max_num(f64::from(n), f64::from(m)) as f32,
+        FpTwoSourceOp::Fminnm => fp_min_num(f64::from(n), f64::from(m)) as f32,
         FpTwoSourceOp::Fnmul => -(n * m),
     }
 }
@@ -1003,11 +1002,79 @@ fn fp_two_source_f64(op: FpTwoSourceOp, n: f64, m: f64) -> f64 {
         FpTwoSourceOp::Fdiv => n / m,
         FpTwoSourceOp::Fadd => n + m,
         FpTwoSourceOp::Fsub => n - m,
-        FpTwoSourceOp::Fmax => n.max(m),
-        FpTwoSourceOp::Fmin => n.min(m),
-        FpTwoSourceOp::Fmaxnm => n.max(m),
-        FpTwoSourceOp::Fminnm => n.min(m),
+        FpTwoSourceOp::Fmax => fp_max(n, m),
+        FpTwoSourceOp::Fmin => fp_min(n, m),
+        FpTwoSourceOp::Fmaxnm => fp_max_num(n, m),
+        FpTwoSourceOp::Fminnm => fp_min_num(n, m),
         FpTwoSourceOp::Fnmul => -(n * m),
+    }
+}
+
+fn fp_max(n: f64, m: f64) -> f64 {
+    if n.is_nan() || m.is_nan() {
+        return f64::NAN;
+    }
+    if n == 0.0 && m == 0.0 {
+        return if n.is_sign_negative() { m } else { n };
+    }
+    if n > m {
+        n
+    } else {
+        m
+    }
+}
+
+fn fp_min(n: f64, m: f64) -> f64 {
+    if n.is_nan() || m.is_nan() {
+        return f64::NAN;
+    }
+    if n == 0.0 && m == 0.0 {
+        return if n.is_sign_negative() { n } else { m };
+    }
+    if n < m {
+        n
+    } else {
+        m
+    }
+}
+
+fn fp_max_num(n: f64, m: f64) -> f64 {
+    if n.is_nan() && m.is_nan() {
+        return f64::NAN;
+    }
+    if n.is_nan() {
+        return m;
+    }
+    if m.is_nan() {
+        return n;
+    }
+    if n == 0.0 && m == 0.0 {
+        return if n.is_sign_negative() { m } else { n };
+    }
+    if n > m {
+        n
+    } else {
+        m
+    }
+}
+
+fn fp_min_num(n: f64, m: f64) -> f64 {
+    if n.is_nan() && m.is_nan() {
+        return f64::NAN;
+    }
+    if n.is_nan() {
+        return m;
+    }
+    if m.is_nan() {
+        return n;
+    }
+    if n == 0.0 && m == 0.0 {
+        return if n.is_sign_negative() { n } else { m };
+    }
+    if n < m {
+        n
+    } else {
+        m
     }
 }
 
@@ -1607,6 +1674,31 @@ mod tests {
         }
     }
 
+    fn unscaled(size: u8, load: bool, rt: u8, offset: i64, mode: IndexMode) -> Instruction {
+        Instruction::LoadStoreUnscaled {
+            size,
+            vector: false,
+            load,
+            rt,
+            rn: 2,
+            offset,
+            mode,
+        }
+    }
+
+    fn register_offset(size: u8, load: bool, rt: u8, rm: u8) -> Instruction {
+        Instruction::LoadStoreRegisterOffset {
+            size,
+            vector: false,
+            load,
+            rt,
+            rn: 2,
+            rm,
+            extend: Extend::Uxtx,
+            amount: 0,
+        }
+    }
+
     #[test]
     fn load_store_unsigned_offset_sizes_and_signedness_from_the_encoding() {
         with(|it| {
@@ -1627,6 +1719,66 @@ mod tests {
                 .unwrap();
             run(it, 0xf940_0446, unsigned_offset(3, true, 6, 8)).unwrap();
             assert_eq!(it.registers.x[6], 0x0102_0304_0506_0708);
+        });
+    }
+
+    #[test]
+    fn ldrsb_sign_extends_a_negative_byte_in_each_addressing_form_from_the_encoding() {
+        with(|it| {
+            it.registers.x[2] = DATA;
+            it.memory.write_u8(DATA, 0x80).unwrap();
+            run(it, 0x3980_0040, unsigned_offset(0, true, 0, 0)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_ffff_ff80);
+            run(it, 0x3880_0040, unscaled(0, true, 0, 0, IndexMode::Offset)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_ffff_ff80);
+            run(it, 0x38a3_6840, register_offset(0, true, 0, 3)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_ffff_ff80);
+            run(it, 0x39c0_0040, unsigned_offset(0, true, 0, 0)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ff80);
+        });
+    }
+
+    #[test]
+    fn ldrsh_sign_extends_a_negative_halfword_in_each_addressing_form_from_the_encoding() {
+        with(|it| {
+            it.registers.x[2] = DATA;
+            it.memory.write_u16(DATA, 0x8001).unwrap();
+            run(it, 0x7980_0040, unsigned_offset(1, true, 0, 0)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_ffff_8001);
+            run(it, 0x7880_0040, unscaled(1, true, 0, 0, IndexMode::Offset)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_ffff_8001);
+            run(it, 0x78a3_6840, register_offset(1, true, 0, 3)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_ffff_8001);
+            run(it, 0x79c0_0040, unsigned_offset(1, true, 0, 0)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_8001);
+        });
+    }
+
+    #[test]
+    fn ldrsw_sign_extends_a_negative_word_in_each_addressing_form_from_the_encoding() {
+        with(|it| {
+            it.registers.x[2] = DATA;
+            it.memory.write_u32(DATA, 0x8000_0001).unwrap();
+            run(it, 0xb980_0040, unsigned_offset(2, true, 0, 0)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_8000_0001);
+            run(it, 0xb880_0040, unscaled(2, true, 0, 0, IndexMode::Offset)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_8000_0001);
+            run(it, 0xb8a3_6840, register_offset(2, true, 0, 3)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff_8000_0001);
+        });
+    }
+
+    #[test]
+    fn prfm_writes_no_register_from_the_encoding() {
+        with(|it| {
+            it.registers.x[0] = 0x1234_5678_9abc_def0;
+            it.registers.x[2] = 0xdead_0000;
+            run(it, 0xf980_0040, unsigned_offset(3, true, 0, 0)).unwrap();
+            assert_eq!(it.registers.x[0], 0x1234_5678_9abc_def0);
+            run(it, 0xf880_0040, unscaled(3, true, 0, 0, IndexMode::Offset)).unwrap();
+            assert_eq!(it.registers.x[0], 0x1234_5678_9abc_def0);
+            run(it, 0xf8a3_6840, register_offset(3, true, 0, 3)).unwrap();
+            assert_eq!(it.registers.x[0], 0x1234_5678_9abc_def0);
         });
     }
 
@@ -2273,19 +2425,18 @@ mod tests {
     }
 
     #[test]
-    fn fcmp_against_zero_ignores_the_second_register() {
+    fn fcmp_against_zero_compares_against_zero_not_the_second_register() {
         with(|it| {
-            it.registers.write_vector(0, u128::from(0.0f32.to_bits()));
-            it.registers.write_vector(1, u128::from(5.0f32.to_bits()));
+            it.registers.write_vector(0, u128::from(5.0f32.to_bits()));
             let compare = Instruction::FloatingPointCompare {
                 precision: FpPrecision::Single,
                 signal: false,
                 zero: true,
                 rn: 0,
-                rm: 1,
+                rm: 0,
             };
             run(it, 0x1e202008, compare).unwrap();
-            assert_eq!(it.registers.nzcv(), NZCV_Z | NZCV_C);
+            assert_eq!(it.registers.nzcv(), NZCV_C);
         });
     }
 
@@ -2338,7 +2489,7 @@ mod tests {
                 condition: Condition::Eq,
                 nzcv: 0b1000,
             };
-            run(it, 0x1e210400, compare).unwrap();
+            run(it, 0x1e210408, compare).unwrap();
             assert_eq!(it.registers.nzcv(), NZCV_N);
         });
     }
@@ -2378,6 +2529,120 @@ mod tests {
             };
             run(it, 0x1f028c20, msub).unwrap();
             assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 4.0);
+        });
+    }
+
+    #[test]
+    fn fmadd_does_not_round_the_intermediate_product() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(0x3f80_0800u32));
+            it.registers.write_vector(2, u128::from(0xbf80_0000u32));
+            let madd = Instruction::FloatingPointThreeSource {
+                precision: FpPrecision::Single,
+                op: FpThreeSourceOp::Fmadd,
+                rd: 0,
+                rn: 1,
+                rm: 1,
+                ra: 2,
+            };
+            run(it, 0x1f010820, madd).unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::from(0x3a00_0400u32));
+        });
+    }
+
+    #[test]
+    fn fmax_propagates_a_nan_operand() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(f32::NAN.to_bits()));
+            it.registers.write_vector(2, u128::from(1.0f32.to_bits()));
+            let max = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fmax,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e224820, max).unwrap();
+            assert!(f32::from_bits(it.registers.read_vector(0) as u32).is_nan());
+        });
+    }
+
+    #[test]
+    fn fmaxnm_returns_the_non_nan_operand() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(f32::NAN.to_bits()));
+            it.registers.write_vector(2, u128::from(1.0f32.to_bits()));
+            let max = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fmaxnm,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e226820, max).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 1.0);
+        });
+    }
+
+    #[test]
+    fn fmax_prefers_positive_zero() {
+        with(|it| {
+            it.registers
+                .write_vector(1, u128::from((-0.0f32).to_bits()));
+            it.registers.write_vector(2, u128::from(0.0f32.to_bits()));
+            let max = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fmax,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e224820, max).unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::from(0.0f32.to_bits()));
+        });
+    }
+
+    #[test]
+    fn fmin_prefers_negative_zero() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(0.0f32.to_bits()));
+            it.registers
+                .write_vector(2, u128::from((-0.0f32).to_bits()));
+            let min = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fmin,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e225820, min).unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::from((-0.0f32).to_bits()));
+        });
+    }
+
+    #[test]
+    fn fsub_and_fnmul_follow_the_encoding() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(7.0f32.to_bits()));
+            it.registers.write_vector(2, u128::from(2.0f32.to_bits()));
+            let sub = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fsub,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e223820, sub).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 5.0);
+            let nmul = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fnmul,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e228820, nmul).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), -14.0);
         });
     }
 }
