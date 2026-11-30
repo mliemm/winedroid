@@ -912,7 +912,7 @@ fn decode_data_processing_register_misc(word: u32) -> Option<Instruction> {
     let set_flags = bit(word, 29);
     match field(word, 23, 21) {
         0b010 => {
-            if !set_flags || bit(word, 11) || bit(word, 10) || bit(word, 4) {
+            if !set_flags || bit(word, 10) || bit(word, 4) {
                 return None;
             }
             Some(Instruction::ConditionalCompare {
@@ -1496,8 +1496,19 @@ mod tests {
     }
 
     #[test]
-    fn ccmp_immediate_w8_0_4_ls_from_libwmmt_text_is_not_representable() {
-        assert_eq!(decode(0x7a409904), None);
+    fn decodes_ccmp_immediate_w8_0_4_ls_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x7a409904),
+            Instruction::ConditionalCompare {
+                sf: false,
+                negate: false,
+                set_flags: true,
+                rd: 4,
+                rn: 8,
+                rm: 0,
+                condition: Condition::Ls
+            }
+        );
     }
 
     #[test]
