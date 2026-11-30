@@ -223,6 +223,15 @@ pub enum FpConvertOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorImmediateOp {
+    Movi,
+    Mvni,
+    Orr,
+    Bic,
+    Fmov,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpTwoSourceOp {
     Fmul,
     Fdiv,
@@ -513,6 +522,14 @@ pub enum Instruction {
         rd: u8,
         imm8: u8,
     },
+    VectorImmediate {
+        q: bool,
+        op: VectorImmediateOp,
+        element_bits: u8,
+        shift: u8,
+        rd: u8,
+        imm8: u8,
+    },
 }
 
 impl Instruction {
@@ -613,7 +630,7 @@ pub fn decode(word: u32) -> Option<Instruction> {
         0b1010 | 0b1011 => decode_branch_system(word),
         0b0100 | 0b0110 | 0b1100 | 0b1110 => decode_load_store(word),
         0b0101 | 0b1101 => decode_data_processing_register(word),
-        0b1111 => decode_simd_fp(word),
+        0b0111 | 0b1111 => decode_simd_fp(word),
         _ => None,
     }
 }
@@ -1131,8 +1148,61 @@ fn decode_simd_fp(word: u32) -> Option<Instruction> {
     match field(word, 31, 24) {
         0x1e | 0x9e => decode_fp_data_processing(word),
         0x1f => decode_fp_three_source(word),
+        0x0f | 0x2f | 0x4f | 0x6f => decode_vector_immediate(word),
         _ => None,
     }
+}
+
+fn decode_vector_immediate(word: u32) -> Option<Instruction> {
+    // cite: armarm MOVI_advsimd_imm#AdvSIMDExpandImm
+    // cite: armarm MVNI_advsimd_imm#AdvSIMDExpandImm
+    // cite: armarm ORR_advsimd_imm#AdvSIMDExpandImm
+    // cite: armarm BIC_advsimd_imm#AdvSIMDExpandImm
+    // cite: armarm FMOV_advsimd#AdvSIMDExpandImm
+    if field(word, 23, 19) != 0 || !bit(word, 10) {
+        return None;
+    }
+    let q = bit(word, 30);
+    let negate = bit(word, 29);
+    let o2 = bit(word, 11);
+    let (op, element_bits, shift) = match (negate, field(word, 15, 12)) {
+        (false, 0b0000) => (VectorImmediateOp::Movi, 32, 0),
+        (false, 0b0001) => (VectorImmediateOp::Orr, 32, 0),
+        (false, 0b0010) => (VectorImmediateOp::Movi, 32, 8),
+        (false, 0b0011) => (VectorImmediateOp::Orr, 32, 8),
+        (false, 0b0100) => (VectorImmediateOp::Movi, 32, 16),
+        (false, 0b0101) => (VectorImmediateOp::Orr, 32, 16),
+        (false, 0b0110) => (VectorImmediateOp::Movi, 32, 24),
+        (false, 0b0111) => (VectorImmediateOp::Orr, 32, 24),
+        (false, 0b1000) => (VectorImmediateOp::Movi, 16, 0),
+        (false, 0b1001) => (VectorImmediateOp::Orr, 16, 0),
+        (false, 0b1010) => (VectorImmediateOp::Movi, 16, 8),
+        (false, 0b1011) => (VectorImmediateOp::Orr, 16, 8),
+        (false, 0b1110) => (VectorImmediateOp::Movi, 8, 0),
+        (false, 0b1111) if !o2 => (VectorImmediateOp::Fmov, 32, 0),
+        (true, 0b0000) => (VectorImmediateOp::Mvni, 32, 0),
+        (true, 0b0001) => (VectorImmediateOp::Bic, 32, 0),
+        (true, 0b0010) => (VectorImmediateOp::Mvni, 32, 8),
+        (true, 0b0011) => (VectorImmediateOp::Bic, 32, 8),
+        (true, 0b0100) => (VectorImmediateOp::Mvni, 32, 16),
+        (true, 0b0101) => (VectorImmediateOp::Bic, 32, 16),
+        (true, 0b0110) => (VectorImmediateOp::Mvni, 32, 24),
+        (true, 0b0111) => (VectorImmediateOp::Bic, 32, 24),
+        (true, 0b1000) => (VectorImmediateOp::Mvni, 16, 0),
+        (true, 0b1001) => (VectorImmediateOp::Bic, 16, 0),
+        (true, 0b1010) => (VectorImmediateOp::Mvni, 16, 8),
+        (true, 0b1011) => (VectorImmediateOp::Bic, 16, 8),
+        (true, 0b1110) => (VectorImmediateOp::Movi, 64, 0),
+        _ => return None,
+    };
+    Some(Instruction::VectorImmediate {
+        q,
+        op,
+        element_bits,
+        shift,
+        rd: reg(word, 0),
+        imm8: ((field(word, 18, 16) << 5) | field(word, 9, 5)) as u8,
+    })
 }
 
 fn decode_fp_data_processing(word: u32) -> Option<Instruction> {

@@ -1,7 +1,7 @@
 use crate::arm64::decode::{
     decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, FpConvertOp, FpOneSourceOp,
     FpPrecision, FpThreeSourceOp, FpTwoSourceOp, IndexMode, Instruction, LogicalOp, MoveWideOp,
-    OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp,
+    OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp, VectorImmediateOp,
 };
 use crate::arm64::memory::{AddressSpace, Fault};
 use crate::arm64::regs::Registers;
@@ -692,6 +692,49 @@ impl<'a> Interpreter<'a> {
             } => {
                 let bits = vfp_expand_imm(imm8, precision);
                 self.registers.write_vector(rd, bits);
+            }
+            Instruction::VectorImmediate {
+                q,
+                op,
+                element_bits,
+                shift,
+                rd,
+                imm8,
+            } => {
+                let lanes = if q {
+                    128 / u32::from(element_bits)
+                } else {
+                    64 / u32::from(element_bits)
+                };
+                let raw = match op {
+                    VectorImmediateOp::Fmov => vfp_expand_imm(imm8, FpPrecision::Single) as u64,
+                    VectorImmediateOp::Movi if element_bits == 64 => {
+                        u64::from(imm8) * 0x0101_0101_0101_0101
+                    }
+                    _ => u64::from(imm8) << shift,
+                };
+                let element = match op {
+                    VectorImmediateOp::Mvni | VectorImmediateOp::Bic => !raw,
+                    _ => raw,
+                };
+                let element_mask = if element_bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << element_bits) - 1
+                };
+                let element = element & element_mask;
+                let mut value = 0u128;
+                for lane in 0..lanes {
+                    value |= u128::from(element) << (lane * u32::from(element_bits));
+                }
+                let width_mask = if q { u128::MAX } else { u128::from(u64::MAX) };
+                let existing = self.registers.read_vector(rd);
+                let result = match op {
+                    VectorImmediateOp::Orr => (existing | value) & width_mask,
+                    VectorImmediateOp::Bic => (existing & !value) & width_mask,
+                    _ => value,
+                };
+                self.registers.write_vector(rd, result);
             }
             Instruction::LoadStoreUnsignedOffset {
                 size,
@@ -3320,6 +3363,170 @@ mod tests {
         with(|it| {
             run(it, 0x1e6e1000, immediate(FpPrecision::Double, 0x70)).unwrap();
             assert_eq!(f64::from_bits(it.registers.read_vector(0) as u64), 1.0);
+        });
+    }
+
+    fn vector_immediate(
+        q: bool,
+        op: VectorImmediateOp,
+        element_bits: u8,
+        shift: u8,
+        imm8: u8,
+    ) -> Instruction {
+        Instruction::VectorImmediate {
+            q,
+            op,
+            element_bits,
+            shift,
+            rd: 0,
+            imm8,
+        }
+    }
+
+    fn replicate(element: u64, element_bits: u8, lanes: u32) -> u128 {
+        let mut value = 0u128;
+        for lane in 0..lanes {
+            value |= u128::from(element) << (lane * u32::from(element_bits));
+        }
+        value
+    }
+
+    #[test]
+    fn movi_places_the_byte_in_every_word() {
+        with(|it| {
+            run(
+                it,
+                0x4f0707e0,
+                vector_immediate(true, VectorImmediateOp::Movi, 32, 0, 0xff),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0xff, 32, 4));
+        });
+    }
+
+    #[test]
+    fn movi_shifted_by_24_places_the_byte_in_the_top_of_every_word() {
+        with(|it| {
+            run(
+                it,
+                0x4f0767e0,
+                vector_immediate(true, VectorImmediateOp::Movi, 32, 24, 0xff),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0xff00_0000, 32, 4));
+        });
+    }
+
+    #[test]
+    fn movi_places_the_byte_in_every_halfword() {
+        with(|it| {
+            run(
+                it,
+                0x4f0787e0,
+                vector_immediate(true, VectorImmediateOp::Movi, 16, 0, 0xff),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0xff, 16, 8));
+        });
+    }
+
+    #[test]
+    fn movi_places_the_byte_in_every_byte() {
+        with(|it| {
+            run(
+                it,
+                0x4f07e7e0,
+                vector_immediate(true, VectorImmediateOp::Movi, 8, 0, 0xff),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::MAX);
+        });
+    }
+
+    #[test]
+    fn movi_replicates_the_byte_across_the_doubleword() {
+        with(|it| {
+            run(
+                it,
+                0x6f07e7e0,
+                vector_immediate(true, VectorImmediateOp::Movi, 64, 0, 0xff),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::MAX);
+        });
+    }
+
+    #[test]
+    fn mvni_inverts_the_element() {
+        with(|it| {
+            run(
+                it,
+                0x6f0707e0,
+                vector_immediate(true, VectorImmediateOp::Mvni, 32, 0, 0xff),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0xffff_ff00, 32, 4));
+        });
+    }
+
+    #[test]
+    fn orr_vector_immediate_keeps_the_destination_bits() {
+        with(|it| {
+            it.registers.write_vector(0, replicate(0x100, 32, 4));
+            run(
+                it,
+                0x4f0717e0,
+                vector_immediate(true, VectorImmediateOp::Orr, 32, 0, 0xff),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0x1ff, 32, 4));
+        });
+    }
+
+    #[test]
+    fn bic_vector_immediate_clears_the_immediate_bits() {
+        with(|it| {
+            it.registers.write_vector(3, u128::MAX);
+            let bic = Instruction::VectorImmediate {
+                q: true,
+                op: VectorImmediateOp::Bic,
+                element_bits: 16,
+                shift: 0,
+                rd: 3,
+                imm8: 0x7c,
+            };
+            run(it, 0x6f039783, bic).unwrap();
+            assert_eq!(it.registers.read_vector(3), replicate(0x7c, 16, 8));
+        });
+    }
+
+    #[test]
+    fn fmov_vector_immediate_replicates_the_expanded_constant() {
+        with(|it| {
+            run(
+                it,
+                0x4f07f7e0,
+                vector_immediate(true, VectorImmediateOp::Fmov, 32, 0, 0xff),
+            )
+            .unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                replicate(u64::from((-1.9375f32).to_bits()), 32, 4)
+            );
+        });
+    }
+
+    #[test]
+    fn movi_zeroes_the_whole_register() {
+        with(|it| {
+            it.registers.write_vector(0, u128::MAX);
+            run(
+                it,
+                0x6f00e400,
+                vector_immediate(true, VectorImmediateOp::Movi, 64, 0, 0),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 0);
         });
     }
 }
