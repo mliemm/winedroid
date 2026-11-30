@@ -1,6 +1,9 @@
 use super::*;
 
+const TEXT_VIEW_TEXT_STORAGE_PRIMITIVE: &str = "TextView text storage";
+
 impl DexProgram {
+    // cite: frameworks-base TextView.java#getText, mText
     pub(in crate::dex_run) fn read_text_view_text(
         &self,
         invocation: &DexInvocation,
@@ -19,10 +22,37 @@ impl DexProgram {
             | DexValue::String(_) => return None,
         }
 
-        Some(
-            self.read_stored_instance_field(&invocation.arguments[0], &text_view_text_field())
-                .unwrap_or(DexValue::String(std::rc::Rc::from(String::new()))),
-        )
+        let receiver = &invocation.arguments[0];
+        if let Some(value) = self.read_stored_instance_field(receiver, &text_view_text_field()) {
+            return Some(value);
+        }
+
+        if let Some(value) = self.text_view_current_text(receiver) {
+            return Some(value);
+        }
+
+        if self.view_id_from_value(receiver).is_none() {
+            crate::missing::record(
+                TEXT_VIEW_TEXT_STORAGE_PRIMITIVE,
+                &format!(
+                    "TextView.getText could not resolve the view's current text\nreceiver: {receiver}\nnext missing primitive: {TEXT_VIEW_TEXT_STORAGE_PRIMITIVE}"
+                ),
+            );
+
+            return None;
+        }
+
+        Some(DexValue::String(std::rc::Rc::from(String::new())))
+    }
+
+    fn text_view_current_text(&self, receiver: &DexValue) -> Option<DexValue> {
+        let view_id = self.view_id_from_value(receiver)?;
+        let canonical = self.canonical_view_for_id(view_id);
+        let candidates = [canonical, view_reference(view_id)];
+
+        candidates
+            .into_iter()
+            .find_map(|view| self.read_stored_instance_field(&view, &text_view_text_field()))
     }
 
     pub(in crate::dex_run) fn write_text_view_text(
@@ -781,5 +811,104 @@ impl DexProgram {
             DexValue::Int(resource_id),
         )
         .then_some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAYOUT_ID: i32 = 2131492893;
+    const VIEW_ID: i32 = 2131296539;
+
+    fn text_view_get_text_method() -> DexMethodId {
+        DexMethodId {
+            class_descriptor: "Landroid/widget/TextView;".to_owned(),
+            name: "getText".to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: "L".to_owned(),
+                return_type: "Ljava/lang/CharSequence;".to_owned(),
+                parameters: Vec::new(),
+            },
+        }
+    }
+
+    fn text_view_invocation(receiver: DexValue) -> DexInvocation {
+        DexInvocation {
+            kind: DexInvokeKind::Virtual,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: smallvec::smallvec![receiver],
+        }
+    }
+
+    fn register_live_view(program: &DexProgram, view: &DexValue) {
+        let root = layout_reference(LAYOUT_ID);
+        let mut runtime = program.runtime.borrow_mut();
+        runtime.content_layouts.push(LAYOUT_ID);
+        runtime
+            .inflated_view_children
+            .insert((map_identity_key(&root), VIEW_ID), view.clone());
+    }
+
+    fn inflated_edit_text(program: &DexProgram) -> DexValue {
+        let view = layout_child_reference(LAYOUT_ID, VIEW_ID, "Landroid/widget/EditText;");
+        assert!(program.write_stored_instance_field(
+            &view,
+            &view_id_field(),
+            DexValue::Int(VIEW_ID),
+        ));
+
+        view
+    }
+
+    fn recorded_text_storage_hits() -> u64 {
+        crate::missing::recorded_entries()
+            .into_iter()
+            .find(|entry| entry.primitive == TEXT_VIEW_TEXT_STORAGE_PRIMITIVE)
+            .map(|entry| entry.count)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn read_text_view_text_resolves_the_registered_view_text() {
+        let program = DexProgram::new(Vec::new());
+        let receiver = inflated_edit_text(&program);
+        register_live_view(&program, &receiver);
+        assert!(program.write_stored_instance_field(
+            &view_reference(VIEW_ID),
+            &text_view_text_field(),
+            DexValue::String(std::rc::Rc::from("7")),
+        ));
+
+        assert_eq!(
+            program.invoke_builtin_method(
+                &text_view_get_text_method(),
+                Some(&text_view_invocation(receiver))
+            ),
+            Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from("7")
+            )))
+        );
+    }
+
+    #[test]
+    fn read_text_view_text_records_missing_storage_for_an_unresolvable_view() {
+        let program = DexProgram::new(Vec::new());
+        let receiver = DexValue::Object(DexObjectRef {
+            id: 41,
+            class_descriptor: std::rc::Rc::from("Landroid/widget/EditText;"),
+        });
+        let hits_before = recorded_text_storage_hits();
+
+        assert_eq!(
+            program.invoke_builtin_method(
+                &text_view_get_text_method(),
+                Some(&text_view_invocation(receiver))
+            ),
+            None
+        );
+        assert!(recorded_text_storage_hits() > hits_before);
     }
 }

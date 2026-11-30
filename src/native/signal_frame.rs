@@ -470,7 +470,6 @@ mod tests {
         assert!(!frame_is_writable(1));
     }
 
-    // cite: bionic mach/vm_region.h#vm_region_basic_info_64, VM_REGION_BASIC_INFO_COUNT_64
     #[test]
     fn region_basic_info_count_matches_the_kernel_struct() {
         assert_eq!(std::mem::size_of::<RegionBasicInfo64>(), 40);

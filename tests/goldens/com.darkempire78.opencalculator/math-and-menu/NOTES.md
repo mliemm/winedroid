@@ -7,6 +7,14 @@
 - `<name>.xml`: winedroid's WINEDROID_UI_DUMP output, frozen as the regression
   golden. validate.sh replays the journey headless and requires an exact
   `diff` match. Regenerate deliberately after an intended projection change.
+- menu.xml was regenerated with the math-and-menu journey after the popup
+  container bounds fix. The overflow ListView rect was derived from the first
+  child's top and the last child's bottom, but the item frames are emitted
+  bottom to top, so the golden carried an inverted
+  `bounds="[192,200][412,104]"`. The container now spans the minimum top and
+  the maximum bottom over every child, so the golden reads
+  `bounds="[192,56][412,248]"`, which is the popup frame itself. The projection
+  is platform independent and the other four checkpoints are unchanged.
 - `windows/result.xml` / `windows/closed.xml`: platform overrides for the
   `result` and `closed` checkpoints. When validate.sh derives
   GOLDEN_PLATFORM=windows from uname it compares against these files instead

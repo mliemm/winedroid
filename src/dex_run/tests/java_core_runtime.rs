@@ -3780,6 +3780,64 @@ fn instant_get_nano_method() -> DexMethodId {
     }
 }
 
+// cite: libcore ZoneId.java#normalized
+#[test]
+fn builtin_zone_id_normalized_returns_a_zone_offset_only_for_fixed_rules() {
+    let program = DexProgram::new(Vec::new());
+    let of = DexMethodId {
+        class_descriptor: "Ljava/time/ZoneId;".to_owned(),
+        name: "of".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "LL".to_owned(),
+            return_type: "Ljava/time/ZoneId;".to_owned(),
+            parameters: vec!["Ljava/lang/String;".to_owned()],
+        },
+    };
+    let normalized = DexMethodId {
+        class_descriptor: "Ljava/time/ZoneId;".to_owned(),
+        name: "normalized".to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: "L".to_owned(),
+            return_type: "Ljava/time/ZoneId;".to_owned(),
+            parameters: Vec::new(),
+        },
+    };
+    let zone_id = |id: &str| {
+        let Some(DexExecutionResult::Value(value)) = program.invoke_builtin_method(
+            &of,
+            Some(&test_invocation(vec![DexValue::String(std::rc::Rc::from(
+                id,
+            ))])),
+        ) else {
+            panic!("ZoneId.of should return a ZoneId");
+        };
+
+        value
+    };
+    let normalized_value = |zone: &DexValue| {
+        let Some(DexExecutionResult::Value(value)) =
+            program.invoke_builtin_method(&normalized, Some(&test_invocation(vec![zone.clone()])))
+        else {
+            panic!("ZoneId.normalized should return a ZoneId");
+        };
+
+        value
+    };
+
+    assert_eq!(
+        normalized_value(&zone_id("UTC")),
+        DexValue::Reference(std::rc::Rc::from("Ljava/time/ZoneOffset;:0"))
+    );
+    assert_eq!(
+        normalized_value(&zone_id("+05:30")),
+        DexValue::Reference(std::rc::Rc::from("Ljava/time/ZoneOffset;:19800"))
+    );
+    let region = zone_id("Europe/Paris");
+    assert_eq!(normalized_value(&region), region);
+    let offset = DexValue::Reference(std::rc::Rc::from("Ljava/time/ZoneOffset;:3600"));
+    assert_eq!(normalized_value(&offset), offset);
+}
+
 // cite: libcore Long.java#compare
 #[test]
 fn long_compare_returns_sign_of_ordering() {

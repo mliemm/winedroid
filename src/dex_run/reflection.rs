@@ -2939,4 +2939,88 @@ mod tests {
         assert_eq!(class_name(DexValue::Int(7)), None);
         assert_eq!(class_name(DexValue::Null), None);
     }
+
+    // cite: frameworks-base SpannableString.java#SpannableString
+    // cite: frameworks-base Spannable.java#Spannable
+    // cite: frameworks-base Spanned.java#Spanned
+    // cite: frameworks-base GetChars.java#GetChars
+    #[test]
+    fn frameworks_base_spannable_string_matches_its_documented_supertypes() {
+        let program = DexProgram::new(Vec::new());
+        let value = DexValue::Object(DexObjectRef {
+            id: 3,
+            class_descriptor: std::rc::Rc::from("Landroid/text/SpannableString;"),
+        });
+
+        for target in [
+            "Landroid/text/Spannable;",
+            "Landroid/text/Spanned;",
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/SpannableStringInternal;",
+            "Ljava/lang/Object;",
+        ] {
+            assert!(program.value_matches_type(&value, target), "{target}");
+        }
+        assert!(!program.value_matches_type(&value, "Ljava/lang/Appendable;"));
+        assert!(!program.value_matches_type(&value, "Landroid/text/Editable;"));
+        assert!(!program.value_matches_type(&value, "Ljava/lang/Comparable;"));
+    }
+
+    // cite: frameworks-base SpannableStringBuilder.java#SpannableStringBuilder
+    // cite: frameworks-base Editable.java#Editable
+    // cite: frameworks-base SpannedString.java#SpannedString
+    #[test]
+    fn frameworks_base_android_text_editable_types_match_their_documented_supertypes() {
+        let program = DexProgram::new(Vec::new());
+
+        for (candidate, target) in [
+            (
+                "Landroid/text/SpannableStringBuilder;",
+                "Landroid/text/Editable;",
+            ),
+            (
+                "Landroid/text/SpannableStringBuilder;",
+                "Landroid/text/Spannable;",
+            ),
+            (
+                "Landroid/text/SpannableStringBuilder;",
+                "Landroid/text/Spanned;",
+            ),
+            (
+                "Landroid/text/SpannableStringBuilder;",
+                "Landroid/text/GetChars;",
+            ),
+            (
+                "Landroid/text/SpannableStringBuilder;",
+                "Ljava/lang/CharSequence;",
+            ),
+            (
+                "Landroid/text/SpannableStringBuilder;",
+                "Ljava/lang/Appendable;",
+            ),
+            ("Landroid/text/SpannedString;", "Landroid/text/Spanned;"),
+            ("Landroid/text/SpannedString;", "Landroid/text/GetChars;"),
+            ("Landroid/text/SpannedString;", "Ljava/lang/CharSequence;"),
+            ("Landroid/text/Editable;", "Landroid/text/Spannable;"),
+            ("Landroid/text/Editable;", "Landroid/text/Spanned;"),
+            ("Landroid/text/Editable;", "Landroid/text/GetChars;"),
+            ("Landroid/text/Editable;", "Ljava/lang/CharSequence;"),
+            ("Landroid/text/Editable;", "Ljava/lang/Appendable;"),
+        ] {
+            assert!(
+                program.descriptor_matches_type(candidate, target),
+                "{candidate} {target}"
+            );
+        }
+
+        assert!(!program
+            .descriptor_matches_type("Landroid/text/SpannedString;", "Landroid/text/Spannable;"));
+        assert!(!program
+            .descriptor_matches_type("Landroid/text/SpannedString;", "Landroid/text/Editable;"));
+        assert!(!program.descriptor_matches_type(
+            "Landroid/text/SpannableStringBuilder;",
+            "Landroid/text/SpannedString;"
+        ));
+    }
 }

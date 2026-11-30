@@ -24,6 +24,7 @@ use crate::skia_renderer;
 
 pub(in crate::host_window) const POST_CLICK_IDLE_REFRESH_LIMIT: usize = 24;
 pub(in crate::host_window) const DEFERRED_INPUT_FRAME_DRIVE_LIMIT: usize = 1;
+pub(in crate::host_window) const GUEST_MAIN_THREAD_DRAIN_LIMIT: usize = 32;
 pub(in crate::host_window) const NANOS_PER_SECOND_F64: f64 = 1_000_000_000.0;
 pub(in crate::host_window) const MAX_EVENT_WAKE_SECONDS: f64 = 0.05;
 pub(in crate::host_window) const MAX_IDLE_WAKE_SECONDS: f64 = 1.0;
@@ -2924,8 +2925,31 @@ pub(in crate::host_window) fn pump_session_once(
     host.pump_events(wake_seconds)?;
     let _ = refresh_idle_render_surface();
     let _ = drive_session_frame_paced(host)?;
+    drain_pending_guest_main_thread_work(host)?;
     host.after_pump()?;
     Ok(())
+}
+
+// cite: frameworks-base Looper.java#loopOnce
+fn drain_pending_guest_main_thread_work(host: &dyn SessionSurfaceHost) -> Result<usize> {
+    if ACTIVE_CLICK_HANDLER.with(|handler| handler.borrow().is_none()) {
+        return Ok(0);
+    }
+
+    let mut drained = 0usize;
+    while !MAIN_THREAD_IDLE.with(|cell| cell.get()) && drained < GUEST_MAIN_THREAD_DRAIN_LIMIT {
+        let _ = drive_session_frame(host, 0)?;
+        drained = drained.saturating_add(1);
+    }
+
+    if drained > 0 {
+        crate::trace::event(
+            "ui",
+            format!("host automation drained {drained} guest main-thread frames"),
+        );
+    }
+
+    Ok(drained)
 }
 
 pub(in crate::host_window) fn drain_idle_surface_refreshes(
@@ -3473,6 +3497,114 @@ mod scheduled_surface_tests {
                 Some("driven")
             );
         });
+        reset_scheduled_surface_test_state();
+    }
+
+    struct LoopTestHost {
+        redraws: Cell<usize>,
+        pumps: Cell<usize>,
+    }
+
+    impl SessionSurfaceHost for LoopTestHost {
+        fn request_redraw(&self) {
+            self.redraws.set(self.redraws.get() + 1);
+        }
+
+        fn refresh_native_text(
+            &self,
+            _handler: &ActivityClickHandler,
+        ) -> Result<Vec<NativeTextUpdate>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl SessionLoopHost for LoopTestHost {
+        fn pump_events(&self, _wake_seconds: f64) -> Result<()> {
+            self.pumps.set(self.pumps.get() + 1);
+            Ok(())
+        }
+
+        fn after_pump(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+    }
+
+    struct DrainCallbacks {
+        drive_frame_calls: Cell<usize>,
+        pending_frames: Cell<usize>,
+    }
+
+    unsafe fn drain_drive_frame(
+        context: *const c_void,
+        _skipped_intervals: i64,
+    ) -> Result<FrameDriveOutcome> {
+        let callbacks = &*(context as *const DrainCallbacks);
+        callbacks
+            .drive_frame_calls
+            .set(callbacks.drive_frame_calls.get() + 1);
+        let pending = callbacks.pending_frames.get();
+        if pending > 0 {
+            callbacks.pending_frames.set(pending - 1);
+        }
+
+        Ok(FrameDriveOutcome {
+            surface: None,
+            wants_more_frames: pending > 0,
+            main_thread_idle: pending == 0,
+            next_wake_delay_millis: None,
+        })
+    }
+
+    unsafe fn drain_read_surface(_context: *const c_void) -> Result<ActivitySurfaceState> {
+        Ok(test_surface("drained"))
+    }
+
+    fn drain_click_handler(callbacks: &DrainCallbacks) -> ActivityClickHandler {
+        unsafe {
+            ActivityClickHandler::new(
+                (callbacks as *const DrainCallbacks).cast(),
+                test_click_view_id,
+                test_click_preference,
+                test_click_touch,
+                test_touch_hold,
+                test_touch_swipe,
+                test_click_dialog_button,
+                test_click_dialog_item,
+                test_focus_view,
+                test_key_input,
+                test_read_view_text,
+                drain_read_surface,
+                test_set_frame_interval,
+                drain_drive_frame,
+            )
+        }
+    }
+
+    #[test]
+    fn pump_session_once_drains_pending_guest_main_thread_work() {
+        reset_scheduled_surface_test_state();
+        AUTOMATION_FRAME_PACER.with(|pacer| {
+            *pacer.borrow_mut() = None;
+        });
+        let host = LoopTestHost {
+            redraws: Cell::new(0),
+            pumps: Cell::new(0),
+        };
+        let callbacks = DrainCallbacks {
+            drive_frame_calls: Cell::new(0),
+            pending_frames: Cell::new(3),
+        };
+        let _guard = ActiveClickHandlerGuard::install(Some(drain_click_handler(&callbacks)));
+
+        pump_session_once(&host, 0.0).expect("session pump should drain guest main-thread work");
+
+        assert_eq!(callbacks.drive_frame_calls.get(), 4);
+        assert_eq!(host.pumps.get(), 1);
+        assert!(MAIN_THREAD_IDLE.with(|cell| cell.get()));
         reset_scheduled_surface_test_state();
     }
 

@@ -370,6 +370,56 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
+        if method.class_descriptor == "Landroid/text/Spanned;"
+            && method.name == "getSpans"
+            && method
+                .proto
+                .descriptor_is("(IILjava/lang/Class;)[Ljava/lang/Object;")
+        {
+            let invocation = invocation?;
+            let value = self.spannable_get_spans(invocation)?;
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
+        if method.class_descriptor == "Landroid/text/Spanned;"
+            && matches!(
+                (method.name.as_str(), method.proto.descriptor().as_str()),
+                ("getSpanStart", "(Ljava/lang/Object;)I")
+                    | ("getSpanEnd", "(Ljava/lang/Object;)I")
+                    | ("getSpanFlags", "(Ljava/lang/Object;)I")
+            )
+        {
+            let invocation = invocation?;
+            let value = match method.name.as_str() {
+                "getSpanStart" => self.spannable_get_span_start(invocation)?,
+                "getSpanEnd" => self.spannable_get_span_end(invocation)?,
+                _ => self.spannable_get_span_flags(invocation)?,
+            };
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
+        if method.class_descriptor == "Landroid/text/Spanned;"
+            && method.name == "nextSpanTransition"
+            && method.proto.descriptor_is("(IILjava/lang/Class;)I")
+        {
+            let invocation = invocation?;
+            let value = self.spannable_next_span_transition(invocation)?;
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
+        if method.class_descriptor == "Landroid/text/Spannable;"
+            && method.name == "removeSpan"
+            && method.proto.descriptor_is("(Ljava/lang/Object;)V")
+        {
+            let invocation = invocation?;
+            self.spannable_remove_span(invocation)?;
+
+            return Some(DexExecutionResult::Void);
+        }
+
         if method.class_descriptor == "Landroid/text/BoringLayout;"
             && method.name == "isBoring"
             && method.proto.descriptor()

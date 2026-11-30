@@ -311,10 +311,7 @@ impl DexProgram {
         }
 
         let descriptor = match self.layout_xml_events(layout_id)? {
-            Some(events) => events.into_iter().find_map(|event| match event {
-                XmlEvent::Start(element) => layout_element_class_descriptor(&element.name),
-                XmlEvent::End(_) => None,
-            }),
+            Some(events) => layout_root_class_descriptor_from_events(events)?,
             None => None,
         };
         self.runtime
@@ -532,7 +529,7 @@ impl DexProgram {
                     } else {
                         xml_element_view_id(&element)
                     };
-                    let descriptor = layout_element_class_descriptor(&element.name)
+                    let descriptor = layout_element_class_descriptor_for_element(&element)?
                         .unwrap_or_else(|| "Landroid/view/View;".to_owned());
                     let view = if let (true, Some(file_root)) = (is_first, file_root) {
                         file_root.clone()
@@ -803,5 +800,128 @@ impl DexProgram {
         let value = crate::layout_render::activity_has_decor_action_bar(&apk_path, &snapshot);
         self.runtime.borrow_mut().decor_action_bar = Some(value);
         value
+    }
+}
+
+// cite: frameworks-base LayoutInflater.java#createViewFromTag
+fn layout_root_class_descriptor_from_events(events: Vec<XmlEvent>) -> Result<Option<String>> {
+    let mut descriptor = None;
+    for event in events {
+        let XmlEvent::Start(element) = event else {
+            continue;
+        };
+        descriptor = layout_element_class_descriptor_for_element(&element)?;
+        if descriptor.is_some() {
+            break;
+        }
+    }
+
+    Ok(descriptor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // cite: frameworks-base LayoutInflater.java#createViewFromTag
+    #[test]
+    fn layout_inflater_substitutes_view_tag_class_attribute() {
+        let program = DexProgram::new(Vec::new());
+        let layout_id = 42;
+        let view_id = 0x7f0b0001;
+        let events = vec![
+            XmlEvent::Start(crate::binary_xml::XmlStartElement {
+                name: "view".to_owned(),
+                namespace: None,
+                attributes: vec![
+                    crate::binary_xml::XmlAttribute {
+                        name: "id".to_owned(),
+                        namespace: Some("http://schemas.android.com/apk/res/android".to_owned()),
+                        value: crate::binary_xml::XmlValue::Reference(view_id),
+                    },
+                    crate::binary_xml::XmlAttribute {
+                        name: "class".to_owned(),
+                        namespace: None,
+                        value: crate::binary_xml::XmlValue::String(
+                            "androidx.appcompat.app.AlertController$RecycleListView".to_owned(),
+                        ),
+                    },
+                ],
+            }),
+            XmlEvent::End(crate::binary_xml::XmlEndElement {
+                name: "view".to_owned(),
+                namespace: None,
+            }),
+        ];
+
+        program
+            .register_layout_events(layout_id, events, None, "layout/42", None, None, 0, None)
+            .expect("layout event registration should substitute the view tag class");
+
+        let inflated = program
+            .runtime
+            .borrow()
+            .inflated_view_children
+            .get(&("layout/42".to_owned(), view_id as i32))
+            .cloned();
+        assert_eq!(
+            inflated,
+            Some(DexValue::Reference(std::rc::Rc::from(
+                "Landroidx/appcompat/app/AlertController$RecycleListView;:layout/42/id/2131427329"
+            )))
+        );
+    }
+
+    // cite: frameworks-base LayoutInflater.java#createViewFromTag, createView
+    #[test]
+    fn layout_inflater_rejects_view_tag_without_class_attribute() {
+        let program = DexProgram::new(Vec::new());
+        let events = vec![
+            XmlEvent::Start(crate::binary_xml::XmlStartElement {
+                name: "view".to_owned(),
+                namespace: None,
+                attributes: Vec::new(),
+            }),
+            XmlEvent::End(crate::binary_xml::XmlEndElement {
+                name: "view".to_owned(),
+                namespace: None,
+            }),
+        ];
+
+        let error = program
+            .register_layout_events(42, events, None, "layout/42", None, None, 0, None)
+            .expect_err("a <view> element without a class attribute cannot be inflated");
+
+        assert!(error
+            .to_string()
+            .contains("next missing primitive: LayoutInflater view tag class attribute"));
+    }
+
+    // cite: frameworks-base LayoutInflater.java#createViewFromTag
+    #[test]
+    fn layout_root_class_descriptor_substitutes_view_tag_class_attribute() {
+        let events = vec![
+            XmlEvent::Start(crate::binary_xml::XmlStartElement {
+                name: "view".to_owned(),
+                namespace: None,
+                attributes: vec![crate::binary_xml::XmlAttribute {
+                    name: "class".to_owned(),
+                    namespace: None,
+                    value: crate::binary_xml::XmlValue::String(
+                        "androidx.appcompat.app.AlertController$RecycleListView".to_owned(),
+                    ),
+                }],
+            }),
+            XmlEvent::End(crate::binary_xml::XmlEndElement {
+                name: "view".to_owned(),
+                namespace: None,
+            }),
+        ];
+
+        assert_eq!(
+            layout_root_class_descriptor_from_events(events)
+                .expect("root class descriptor should substitute the view tag class"),
+            Some("Landroidx/appcompat/app/AlertController$RecycleListView;".to_owned())
+        );
     }
 }

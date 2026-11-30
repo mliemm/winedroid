@@ -4767,6 +4767,14 @@ impl DexProgram {
         self.enqueue_host_action_for_implicit_intent(invocation)
     }
 
+    fn intent_data_string(&self, intent: &DexValue) -> Option<String> {
+        let uri = self.read_stored_instance_field(intent, &intent_data_uri_field())?;
+        match self.read_stored_instance_field(&uri, &uri_string_field())? {
+            DexValue::String(value) => Some(value.to_string()),
+            _ => None,
+        }
+    }
+
     fn enqueue_host_action_for_implicit_intent(&self, invocation: &DexInvocation) -> Result<()> {
         let Some(intent) = invocation.arguments.get(1) else {
             return Err(WinedroidError::new(
@@ -4783,7 +4791,9 @@ impl DexProgram {
 
         if action != std::rc::Rc::from(ANDROID_INTENT_ACTION_VIEW) {
             return Err(WinedroidError::new(format!(
-                "Context.startActivity implicit Intent action is not implemented\naction: {action}\nnext missing primitive: Android implicit Intent activity resolution"
+                "Context.startActivity implicit Intent action is not implemented\naction: {action}\ndata: {}\nnext missing primitive: Android implicit Intent activity resolution",
+                self.intent_data_string(intent)
+                    .unwrap_or_else(|| "<none>".to_owned())
             )));
         }
 

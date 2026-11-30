@@ -1376,11 +1376,21 @@ fn overlay_dump_node(
         list.children.push(item);
     }
 
-    if let (Some(first), Some(last)) = (list.children.first(), list.children.last()) {
-        list.left = first.left;
-        list.top = first.top;
-        list.right = first.right.max(last.right);
-        list.bottom = last.bottom;
+    if let Some(first) = list.children.first() {
+        let mut left = first.left;
+        let mut top = first.top;
+        let mut right = first.right;
+        let mut bottom = first.bottom;
+        for child in &list.children {
+            left = left.min(child.left);
+            top = top.min(child.top);
+            right = right.max(child.right);
+            bottom = bottom.max(child.bottom);
+        }
+        list.left = left;
+        list.top = top;
+        list.right = right;
+        list.bottom = bottom;
     }
     list
 }
@@ -1887,6 +1897,70 @@ mod tests {
         assert_eq!(frames[0].frame.width, 220);
         assert_eq!(frames[0].frame.height, ACTIVITY_OVERLAY_ITEM_HEIGHT);
         assert_eq!(frames[1].frame.y, 104);
+    }
+
+    #[test]
+    fn overlay_dump_node_bounds_span_every_item_frame() {
+        let elements = vec![ActivityTextElement {
+            text: String::new(),
+            kind: ActivityTextKind::Button,
+            view_id: Some(ACTION_BAR_OVERFLOW_TOGGLE_ID),
+            preference_key: None,
+            accessory: None,
+            image: None,
+            text_size: None,
+            text_padding_left: 0,
+            text_padding_right: 0,
+            text_color: None,
+            background_color: None,
+            alignment: ActivityTextAlignment::Start,
+            editable: false,
+            cursor: None,
+            x: 368,
+            y: 8,
+            width: 44,
+            height: 44,
+            clip: None,
+            background_corner_radius: 0,
+            background_border_color: None,
+            background_border_width: 0,
+            elevation_px: 0,
+        }];
+        let overlay = ActivityOverlay {
+            anchor_view_id: Some(ACTION_BAR_OVERFLOW_TOGGLE_ID),
+            items: vec![
+                ActivityOverlayItem {
+                    item_id: 1,
+                    text: "Clear History".to_owned(),
+                    enabled: true,
+                },
+                ActivityOverlayItem {
+                    item_id: 2,
+                    text: "Settings".to_owned(),
+                    enabled: true,
+                },
+                ActivityOverlayItem {
+                    item_id: 3,
+                    text: "About".to_owned(),
+                    enabled: true,
+                },
+                ActivityOverlayItem {
+                    item_id: 4,
+                    text: "Support Us".to_owned(),
+                    enabled: true,
+                },
+            ],
+        };
+        let names = std::collections::BTreeMap::new();
+
+        let node = overlay_dump_node(420, 760, &elements, &overlay, &names);
+
+        assert_eq!(node.children.len(), 4);
+        assert_eq!(
+            (node.left, node.top, node.right, node.bottom),
+            (192, 56, 412, 248)
+        );
+        assert!(node.top < node.bottom);
     }
 
     #[test]

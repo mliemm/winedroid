@@ -482,6 +482,17 @@ impl DexProgram {
             return Some(DexExecutionResult::Value(value));
         }
 
+        if method.class_descriptor == "Ljava/time/ZoneId;"
+            && method.name == "normalized"
+            && method.proto.descriptor_is("()Ljava/time/ZoneId;")
+        {
+            // cite: libcore ZoneId.java#normalized
+            let invocation = invocation?;
+            let value = self.zone_id_normalized(invocation)?;
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
         if method.class_descriptor == "Ljava/time/zone/ZoneRules;"
             && method.name == "isFixedOffset"
             && method.proto.descriptor_is("()Z")
@@ -3405,6 +3416,29 @@ impl DexProgram {
         );
 
         Some(rules)
+    }
+
+    // cite: libcore ZoneId.java#normalized
+    fn zone_id_normalized(&self, invocation: &DexInvocation) -> Option<DexValue> {
+        if invocation.arguments.len() != 1 {
+            return None;
+        }
+        let zone = &invocation.arguments[0];
+        if zone_offset_total_seconds(zone).is_some() {
+            return Some(zone.clone());
+        }
+        let id = self.zone_id_get_id(invocation)?;
+        let Some(rules) = crate::tzdata::zone_rules_for_id(&id) else {
+            return Some(zone.clone());
+        };
+        if !rules.is_fixed() {
+            return Some(zone.clone());
+        }
+
+        Some(DexValue::Reference(std::rc::Rc::from(format!(
+            "Ljava/time/ZoneOffset;:{}",
+            rules.offset_seconds_at(0)
+        ))))
     }
 
     fn zone_rules_data(&self, invocation: &DexInvocation) -> Option<crate::tzdata::ZoneRulesData> {

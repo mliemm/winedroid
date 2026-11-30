@@ -4094,6 +4094,57 @@ fn start_activity_from_implicit_intent_errors_at_named_primitive() {
 }
 
 #[test]
+fn start_activity_from_app_locale_settings_intent_records_the_unresolved_intent() {
+    let program = DexProgram::new(Vec::new());
+    let intent = DexValue::Object(DexObjectRef {
+        id: 2,
+        class_descriptor: std::rc::Rc::from("Landroid/content/Intent;"),
+    });
+    let uri = DexValue::Object(DexObjectRef {
+        id: 3,
+        class_descriptor: std::rc::Rc::from("Landroid/net/Uri;"),
+    });
+    program.write_stored_instance_field(
+        &intent,
+        &intent_action_field(),
+        DexValue::String(std::rc::Rc::from("android.settings.APP_LOCALE_SETTINGS")),
+    );
+    program.write_stored_instance_field(&intent, &intent_data_uri_field(), uri.clone());
+    program.write_stored_instance_field(
+        &uri,
+        &uri_string_field(),
+        DexValue::String(std::rc::Rc::from("package:com.darkempire78.opencalculator")),
+    );
+
+    let invocation = test_invocation(vec![
+        DexValue::Object(DexObjectRef {
+            id: 1,
+            class_descriptor: std::rc::Rc::from("Lexample/MainActivity;"),
+        }),
+        intent,
+    ]);
+    let error = program
+        .start_activity_from_intent(&invocation, 0)
+        .expect_err("an implicit settings Intent should fail explicitly");
+
+    assert!(
+        error
+            .to_string()
+            .contains("action: android.settings.APP_LOCALE_SETTINGS"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("data: package:com.darkempire78.opencalculator"),
+        "unexpected error: {error}"
+    );
+    assert!(crate::missing::recorded_entries()
+        .iter()
+        .any(|entry| { entry.primitive == "Android implicit Intent activity resolution" }));
+}
+
+#[test]
 fn start_activity_from_action_view_web_intent_enqueues_browser_action() {
     let program = DexProgram::new(Vec::new());
     let intent = DexValue::Object(DexObjectRef {

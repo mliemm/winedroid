@@ -2076,3 +2076,31 @@ pub(in crate::dex_run) fn layout_element_class_descriptor(name: &str) -> Option<
 
     Some(descriptor.to_owned())
 }
+
+// cite: frameworks-base LayoutInflater.java#createViewFromTag
+pub(in crate::dex_run) fn layout_element_class_descriptor_for_element(
+    element: &binary_xml::XmlStartElement,
+) -> Result<Option<String>> {
+    if element.name != "view" {
+        return Ok(layout_element_class_descriptor(&element.name));
+    }
+
+    let class_name = element
+        .attribute("class")
+        .and_then(|attribute| match &attribute.value {
+            binary_xml::XmlValue::String(value) => Some(value.as_str()),
+            _ => None,
+        })
+        .filter(|class_name| !class_name.is_empty());
+    let Some(class_name) = class_name else {
+        let primitive = "LayoutInflater view tag class attribute";
+        let message = format!(
+            "FIXME: LayoutInflater cannot inflate a <view> element without a class attribute\nnext missing primitive: {primitive}"
+        );
+        crate::missing::record(primitive, &message);
+
+        return Err(WinedroidError::new(message));
+    };
+
+    Ok(layout_element_class_descriptor(class_name))
+}

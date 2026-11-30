@@ -433,6 +433,14 @@ pub(super) fn bootstrap_superclass_descriptor(class_descriptor: &str) -> Option<
         "Landroid/text/BoringLayout;" => Some("Landroid/text/Layout;"),
         // cite: frameworks-base Layout.java#Layout
         "Landroid/text/Layout;" => Some("Ljava/lang/Object;"),
+        // cite: frameworks-base SpannableString.java#SpannableString
+        "Landroid/text/SpannableString;" => Some("Landroid/text/SpannableStringInternal;"),
+        // cite: frameworks-base SpannedString.java#SpannedString
+        "Landroid/text/SpannedString;" => Some("Landroid/text/SpannableStringInternal;"),
+        // cite: frameworks-base SpannableStringInternal.java#SpannableStringInternal
+        "Landroid/text/SpannableStringInternal;" => Some("Ljava/lang/Object;"),
+        // cite: frameworks-base SpannableStringBuilder.java#SpannableStringBuilder
+        "Landroid/text/SpannableStringBuilder;" => Some("Ljava/lang/Object;"),
         // cite: frameworks-base DecorView.java#DecorView
         "Lcom/android/internal/policy/DecorView;" => Some("Landroid/widget/FrameLayout;"),
         "Landroid/text/style/BackgroundColorSpan;" => Some("Landroid/text/style/CharacterStyle;"),
@@ -782,6 +790,42 @@ pub(super) fn bootstrap_direct_interface_descriptors(
         // cite: frameworks-base WindowManagerImpl.java#WindowManagerImpl
         "Landroid/view/WindowManagerImpl;" => &["Landroid/view/WindowManager;"],
         "Landroid/os/Bundle;" => &["Ljava/lang/Cloneable;", "Landroid/os/Parcelable;"],
+        // cite: frameworks-base SpannableString.java#SpannableString
+        "Landroid/text/SpannableString;" => &[
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/Spannable;",
+        ],
+        // cite: frameworks-base SpannedString.java#SpannedString
+        "Landroid/text/SpannedString;" => &[
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/Spanned;",
+        ],
+        // cite: frameworks-base SpannableStringBuilder.java#SpannableStringBuilder
+        "Landroid/text/SpannableStringBuilder;" => &[
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/Spannable;",
+            "Landroid/text/Editable;",
+            "Ljava/lang/Appendable;",
+            "Landroid/text/GraphicsOperations;",
+        ],
+        // cite: frameworks-base Editable.java#Editable
+        "Landroid/text/Editable;" => &[
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/Spannable;",
+            "Ljava/lang/Appendable;",
+        ],
+        // cite: frameworks-base Spannable.java#Spannable
+        "Landroid/text/Spannable;" => &["Landroid/text/Spanned;"],
+        // cite: frameworks-base Spanned.java#Spanned
+        "Landroid/text/Spanned;" => &["Ljava/lang/CharSequence;"],
+        // cite: frameworks-base GetChars.java#GetChars
+        "Landroid/text/GetChars;" => &["Ljava/lang/CharSequence;"],
+        // cite: frameworks-base GraphicsOperations.java#GraphicsOperations
+        "Landroid/text/GraphicsOperations;" => &["Ljava/lang/CharSequence;"],
         // cite: frameworks-base AbstractCursor.java#AbstractCursor
         "Landroid/database/AbstractCursor;" => &["Landroid/database/CrossProcessCursor;"],
         // cite: frameworks-base CrossProcessCursor.java#CrossProcessCursor
@@ -860,6 +904,16 @@ pub(super) fn is_bootstrap_interface_descriptor(class_descriptor: &str) -> bool 
             // cite: frameworks-base CrossProcessCursor.java#CrossProcessCursor
             | "Landroid/database/CrossProcessCursor;"
             | "Landroid/os/Parcelable;"
+            // cite: frameworks-base Spannable.java#Spannable
+            | "Landroid/text/Spannable;"
+            // cite: frameworks-base Spanned.java#Spanned
+            | "Landroid/text/Spanned;"
+            // cite: frameworks-base GetChars.java#GetChars
+            | "Landroid/text/GetChars;"
+            // cite: frameworks-base Editable.java#Editable
+            | "Landroid/text/Editable;"
+            // cite: frameworks-base GraphicsOperations.java#GraphicsOperations
+            | "Landroid/text/GraphicsOperations;"
     )
 }
 

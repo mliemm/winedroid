@@ -1229,6 +1229,201 @@ fn builtin_spannable_string_constructor_stores_char_sequence_text() {
     );
 }
 
+// cite: frameworks-base Spanned.java#getSpans, getSpanStart, getSpanEnd, getSpanFlags, nextSpanTransition
+// cite: frameworks-base Spannable.java#removeSpan
+#[test]
+fn builtin_spanned_readers_report_the_spans_a_spannable_stored() {
+    let program = DexProgram::new(Vec::new());
+    let spannable = DexValue::Object(DexObjectRef {
+        id: 21,
+        class_descriptor: std::rc::Rc::from("Landroid/text/SpannableString;"),
+    });
+    let span = DexValue::Object(DexObjectRef {
+        id: 22,
+        class_descriptor: std::rc::Rc::from("Landroid/text/style/CharacterStyle;"),
+    });
+    let other = DexValue::Object(DexObjectRef {
+        id: 23,
+        class_descriptor: std::rc::Rc::from("Landroid/text/style/CharacterStyle;"),
+    });
+    let character_style = DexValue::Reference(std::rc::Rc::from(
+        "Ljava/lang/Class;:Landroid/text/style/CharacterStyle;",
+    ));
+    let method = |class_descriptor: &str,
+                  name: &str,
+                  shorty: &str,
+                  return_type: &str,
+                  parameters: &[&str]| DexMethodId {
+        class_descriptor: class_descriptor.to_owned(),
+        name: name.to_owned(),
+        proto: crate::dex::DexProto {
+            shorty: shorty.to_owned(),
+            return_type: return_type.to_owned(),
+            parameters: parameters.iter().map(|value| (*value).to_owned()).collect(),
+        },
+    };
+    let set_span = method(
+        "Landroid/text/Spannable;",
+        "setSpan",
+        "VLIII",
+        "V",
+        &["Ljava/lang/Object;", "I", "I", "I"],
+    );
+    let get_spans = method(
+        "Landroid/text/Spanned;",
+        "getSpans",
+        "LIIL",
+        "[Ljava/lang/Object;",
+        &["I", "I", "Ljava/lang/Class;"],
+    );
+    let get_span_start = method(
+        "Landroid/text/Spanned;",
+        "getSpanStart",
+        "IL",
+        "I",
+        &["Ljava/lang/Object;"],
+    );
+    let get_span_end = method(
+        "Landroid/text/Spanned;",
+        "getSpanEnd",
+        "IL",
+        "I",
+        &["Ljava/lang/Object;"],
+    );
+    let get_span_flags = method(
+        "Landroid/text/Spanned;",
+        "getSpanFlags",
+        "IL",
+        "I",
+        &["Ljava/lang/Object;"],
+    );
+    let next_span_transition = method(
+        "Landroid/text/Spanned;",
+        "nextSpanTransition",
+        "IIL",
+        "I",
+        &["I", "I", "Ljava/lang/Class;"],
+    );
+    let remove_span = method(
+        "Landroid/text/Spannable;",
+        "removeSpan",
+        "VL",
+        "V",
+        &["Ljava/lang/Object;"],
+    );
+    let call = |method: &DexMethodId, arguments: Vec<DexValue>| {
+        program.invoke_builtin_method(method, Some(&test_invocation(arguments)))
+    };
+    let constructor = method(
+        "Landroid/text/SpannableString;",
+        "<init>",
+        "VL",
+        "V",
+        &["Ljava/lang/CharSequence;"],
+    );
+
+    assert_eq!(
+        call(
+            &constructor,
+            vec![
+                spannable.clone(),
+                DexValue::String(std::rc::Rc::from("meditation"))
+            ]
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        call(
+            &set_span,
+            vec![
+                spannable.clone(),
+                span.clone(),
+                DexValue::Int(2),
+                DexValue::Int(7),
+                DexValue::Int(33),
+            ]
+        ),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        call(
+            &set_span,
+            vec![
+                spannable.clone(),
+                other.clone(),
+                DexValue::Int(8),
+                DexValue::Int(10),
+                DexValue::Int(0),
+            ]
+        ),
+        Some(DexExecutionResult::Void)
+    );
+
+    let Some(DexExecutionResult::Value(spans)) = call(
+        &get_spans,
+        vec![
+            spannable.clone(),
+            DexValue::Int(0),
+            DexValue::Int(7),
+            character_style,
+        ],
+    ) else {
+        panic!("getSpans should return an array");
+    };
+    assert_eq!(
+        program
+            .runtime
+            .borrow()
+            .array_entries
+            .get(&map_identity_key(&spans))
+            .cloned(),
+        Some(vec![span.clone()])
+    );
+
+    assert_eq!(
+        call(&get_span_start, vec![spannable.clone(), span.clone()]),
+        Some(DexExecutionResult::Value(DexValue::Int(2)))
+    );
+    assert_eq!(
+        call(&get_span_end, vec![spannable.clone(), span.clone()]),
+        Some(DexExecutionResult::Value(DexValue::Int(7)))
+    );
+    assert_eq!(
+        call(&get_span_flags, vec![spannable.clone(), span.clone()]),
+        Some(DexExecutionResult::Value(DexValue::Int(33)))
+    );
+    assert_eq!(
+        call(
+            &next_span_transition,
+            vec![
+                spannable.clone(),
+                DexValue::Int(0),
+                DexValue::Int(20),
+                DexValue::Null,
+            ]
+        ),
+        Some(DexExecutionResult::Value(DexValue::Int(2)))
+    );
+    assert_eq!(
+        call(&remove_span, vec![spannable.clone(), span.clone()]),
+        Some(DexExecutionResult::Void)
+    );
+    assert_eq!(
+        program
+            .runtime
+            .borrow()
+            .spannable_spans
+            .get(&map_identity_key(&spannable))
+            .cloned(),
+        Some(vec![SpannableSpanState {
+            value: other,
+            start: 8,
+            end: 10,
+            flags: 0,
+        }])
+    );
+}
+
 #[test]
 // cite: frameworks-base Paint.java#Paint, HIDDEN_DEFAULT_PAINT_FLAGS
 fn builtin_paint_constructors_match_frameworks_base_paint_defaults() {

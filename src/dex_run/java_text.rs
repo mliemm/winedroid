@@ -834,6 +834,136 @@ impl DexProgram {
         Some(())
     }
 
+    fn spannable_span_state(&self, invocation: &DexInvocation) -> Option<SpannableSpanState> {
+        if invocation.arguments.len() != 2 {
+            return None;
+        }
+        let key = map_identity_key(&invocation.arguments[0]);
+        let span_key = map_identity_key(&invocation.arguments[1]);
+        self.runtime
+            .borrow()
+            .spannable_spans
+            .get(&key)?
+            .iter()
+            .find(|span| map_identity_key(&span.value) == span_key)
+            .cloned()
+    }
+
+    fn spannable_span_type_descriptor(&self, value: &DexValue) -> Option<Option<String>> {
+        match value {
+            DexValue::Null => Some(None),
+            value => Some(Some(
+                super::reflection::class_reference_descriptor_from_value(value)?.to_owned(),
+            )),
+        }
+    }
+
+    // cite: frameworks-base Spanned.java#getSpans
+    pub(super) fn spannable_get_spans(&self, invocation: &DexInvocation) -> Option<DexValue> {
+        if invocation.arguments.len() != 4 {
+            return None;
+        }
+        let DexValue::Int(query_start) = invocation.arguments[1] else {
+            return None;
+        };
+        let DexValue::Int(query_end) = invocation.arguments[2] else {
+            return None;
+        };
+        let type_descriptor = self.spannable_span_type_descriptor(&invocation.arguments[3])?;
+        let key = map_identity_key(&invocation.arguments[0]);
+        let spans = self
+            .runtime
+            .borrow()
+            .spannable_spans
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let values: Vec<DexValue> = spans
+            .into_iter()
+            .filter(|span| span.start <= query_end && span.end >= query_start)
+            .filter(|span| match &type_descriptor {
+                None => true,
+                Some(descriptor) => self.value_matches_type(&span.value, descriptor),
+            })
+            .map(|span| span.value)
+            .collect();
+        let array_descriptor = match &type_descriptor {
+            Some(descriptor) => format!("[{descriptor}"),
+            None => "[Ljava/lang/Object;".to_owned(),
+        };
+
+        Some(self.allocate_filled_array(array_descriptor, values))
+    }
+
+    // cite: frameworks-base Spanned.java#getSpanStart
+    pub(super) fn spannable_get_span_start(&self, invocation: &DexInvocation) -> Option<DexValue> {
+        Some(DexValue::Int(self.spannable_span_state(invocation)?.start))
+    }
+
+    // cite: frameworks-base Spanned.java#getSpanEnd
+    pub(super) fn spannable_get_span_end(&self, invocation: &DexInvocation) -> Option<DexValue> {
+        Some(DexValue::Int(self.spannable_span_state(invocation)?.end))
+    }
+
+    // cite: frameworks-base Spanned.java#getSpanFlags
+    pub(super) fn spannable_get_span_flags(&self, invocation: &DexInvocation) -> Option<DexValue> {
+        Some(DexValue::Int(self.spannable_span_state(invocation)?.flags))
+    }
+
+    // cite: frameworks-base Spanned.java#nextSpanTransition
+    pub(super) fn spannable_next_span_transition(
+        &self,
+        invocation: &DexInvocation,
+    ) -> Option<DexValue> {
+        if invocation.arguments.len() != 4 {
+            return None;
+        }
+        let DexValue::Int(start) = invocation.arguments[1] else {
+            return None;
+        };
+        let DexValue::Int(limit) = invocation.arguments[2] else {
+            return None;
+        };
+        let type_descriptor = self.spannable_span_type_descriptor(&invocation.arguments[3])?;
+        let key = map_identity_key(&invocation.arguments[0]);
+        let spans = self
+            .runtime
+            .borrow()
+            .spannable_spans
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let mut next = limit;
+        for span in spans {
+            if let Some(descriptor) = &type_descriptor {
+                if !self.value_matches_type(&span.value, descriptor) {
+                    continue;
+                }
+            }
+            for boundary in [span.start, span.end] {
+                if boundary > start && boundary < next {
+                    next = boundary;
+                }
+            }
+        }
+
+        Some(DexValue::Int(next))
+    }
+
+    // cite: frameworks-base Spannable.java#removeSpan
+    pub(super) fn spannable_remove_span(&self, invocation: &DexInvocation) -> Option<()> {
+        if invocation.arguments.len() != 2 {
+            return None;
+        }
+        let key = map_identity_key(&invocation.arguments[0]);
+        let span_key = map_identity_key(&invocation.arguments[1]);
+        if let Some(spans) = self.runtime.borrow_mut().spannable_spans.get_mut(&key) {
+            spans.retain(|span| map_identity_key(&span.value) != span_key);
+        }
+
+        Some(())
+    }
+
     pub(super) fn initialize_foreground_color_span(
         &self,
         invocation: &DexInvocation,

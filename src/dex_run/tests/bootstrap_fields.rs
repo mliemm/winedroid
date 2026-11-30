@@ -1127,3 +1127,102 @@ fn bootstraps_context_aware_helper_context_as_null_and_accepts_writes() {
     assert_eq!(bootstrap_instance_field(&field), Some(DexValue::Null));
     assert!(bootstrap_instance_field_write(&field));
 }
+
+// cite: frameworks-base SpannableString.java#SpannableString
+// cite: frameworks-base SpannableStringInternal.java#SpannableStringInternal
+// cite: frameworks-base Spannable.java#Spannable
+// cite: frameworks-base Spanned.java#Spanned
+// cite: frameworks-base GetChars.java#GetChars
+#[test]
+fn bootstraps_android_text_spannable_string_hierarchy() {
+    assert_eq!(
+        bootstrap_superclass_descriptor("Landroid/text/SpannableString;"),
+        Some("Landroid/text/SpannableStringInternal;")
+    );
+    assert_eq!(
+        bootstrap_superclass_descriptor("Landroid/text/SpannableStringInternal;"),
+        Some("Ljava/lang/Object;")
+    );
+    assert_eq!(
+        bootstrap_direct_interface_descriptors("Landroid/text/SpannableString;"),
+        &[
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/Spannable;",
+        ]
+    );
+    assert_eq!(
+        bootstrap_direct_interface_descriptors("Landroid/text/Spannable;"),
+        &["Landroid/text/Spanned;"]
+    );
+    assert_eq!(
+        bootstrap_direct_interface_descriptors("Landroid/text/Spanned;"),
+        &["Ljava/lang/CharSequence;"]
+    );
+    assert_eq!(
+        bootstrap_direct_interface_descriptors("Landroid/text/GetChars;"),
+        &["Ljava/lang/CharSequence;"]
+    );
+    for descriptor in [
+        "Landroid/text/Spannable;",
+        "Landroid/text/Spanned;",
+        "Landroid/text/GetChars;",
+        "Landroid/text/Editable;",
+        "Landroid/text/GraphicsOperations;",
+    ] {
+        assert!(
+            is_bootstrap_interface_descriptor(descriptor),
+            "{descriptor}"
+        );
+    }
+    assert!(is_bootstrap_class_descriptor(
+        "Landroid/text/SpannableString;"
+    ));
+}
+
+// cite: frameworks-base SpannableStringBuilder.java#SpannableStringBuilder
+// cite: frameworks-base Editable.java#Editable
+// cite: frameworks-base SpannedString.java#SpannedString
+#[test]
+fn bootstraps_android_text_editable_hierarchy() {
+    assert_eq!(
+        bootstrap_superclass_descriptor("Landroid/text/SpannableStringBuilder;"),
+        Some("Ljava/lang/Object;")
+    );
+    assert_eq!(
+        bootstrap_superclass_descriptor("Landroid/text/SpannedString;"),
+        Some("Landroid/text/SpannableStringInternal;")
+    );
+    assert_eq!(
+        bootstrap_direct_interface_descriptors("Landroid/text/SpannableStringBuilder;"),
+        &[
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/Spannable;",
+            "Landroid/text/Editable;",
+            "Ljava/lang/Appendable;",
+            "Landroid/text/GraphicsOperations;",
+        ]
+    );
+    assert_eq!(
+        bootstrap_direct_interface_descriptors("Landroid/text/Editable;"),
+        &[
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/Spannable;",
+            "Ljava/lang/Appendable;",
+        ]
+    );
+    assert_eq!(
+        bootstrap_direct_interface_descriptors("Landroid/text/SpannedString;"),
+        &[
+            "Ljava/lang/CharSequence;",
+            "Landroid/text/GetChars;",
+            "Landroid/text/Spanned;",
+        ]
+    );
+    assert_eq!(
+        bootstrap_direct_interface_descriptors("Landroid/text/GraphicsOperations;"),
+        &["Ljava/lang/CharSequence;"]
+    );
+}
