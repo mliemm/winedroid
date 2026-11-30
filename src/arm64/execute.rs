@@ -685,6 +685,14 @@ impl<'a> Interpreter<'a> {
                 rd,
                 rn,
             } => self.fp_convert(precision, sf, op, rd, rn),
+            Instruction::FloatingPointImmediate {
+                precision,
+                rd,
+                imm8,
+            } => {
+                let bits = vfp_expand_imm(imm8, precision);
+                self.registers.write_vector(rd, bits);
+            }
             Instruction::LoadStoreUnsignedOffset {
                 size,
                 vector,
@@ -1205,6 +1213,27 @@ fn fp_one_source_f64(op: FpOneSourceOp, n: f64) -> f64 {
         FpOneSourceOp::Frintx => n.round_ties_even(),
         FpOneSourceOp::Frinti => n.round_ties_even(),
         FpOneSourceOp::FcvtToDouble | FpOneSourceOp::FcvtToSingle => n,
+    }
+}
+
+fn vfp_expand_imm(imm8: u8, precision: FpPrecision) -> u128 {
+    let sign = u64::from(imm8 >> 7);
+    let exponent = i32::from((imm8 >> 4) & 7);
+    let mantissa = u64::from(imm8 & 15);
+    let unbiased = if exponent < 4 {
+        exponent + 1
+    } else {
+        exponent - 7
+    };
+    match precision {
+        FpPrecision::Single => {
+            let biased = (127 + unbiased) as u64;
+            u128::from((sign << 31) | (biased << 23) | (mantissa << 19))
+        }
+        FpPrecision::Double => {
+            let biased = (1023 + unbiased) as u64;
+            u128::from((sign << 63) | (biased << 52) | (mantissa << 48))
+        }
     }
 }
 
@@ -3243,6 +3272,54 @@ mod tests {
             )
             .unwrap();
             assert_eq!(it.registers.x[0], 0x7ff0_0000_0000_0001);
+        });
+    }
+
+    fn immediate(precision: FpPrecision, imm8: u8) -> Instruction {
+        Instruction::FloatingPointImmediate {
+            precision,
+            rd: 0,
+            imm8,
+        }
+    }
+
+    #[test]
+    fn fmov_single_immediate_expands_one() {
+        with(|it| {
+            run(it, 0x1e2e1000, immediate(FpPrecision::Single, 0x70)).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 1.0);
+        });
+    }
+
+    #[test]
+    fn fmov_single_immediate_expands_two() {
+        with(|it| {
+            run(it, 0x1e201000, immediate(FpPrecision::Single, 0x00)).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 2.0);
+        });
+    }
+
+    #[test]
+    fn fmov_single_immediate_expands_the_smallest_magnitude() {
+        with(|it| {
+            run(it, 0x1e281000, immediate(FpPrecision::Single, 0x40)).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 0.125);
+        });
+    }
+
+    #[test]
+    fn fmov_single_immediate_expands_a_negative_fraction() {
+        with(|it| {
+            run(it, 0x1e3ff000, immediate(FpPrecision::Single, 0xff)).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), -1.9375);
+        });
+    }
+
+    #[test]
+    fn fmov_double_immediate_expands_one() {
+        with(|it| {
+            run(it, 0x1e6e1000, immediate(FpPrecision::Double, 0x70)).unwrap();
+            assert_eq!(f64::from_bits(it.registers.read_vector(0) as u64), 1.0);
         });
     }
 }

@@ -508,6 +508,11 @@ pub enum Instruction {
         rd: u8,
         rn: u8,
     },
+    FloatingPointImmediate {
+        precision: FpPrecision,
+        rd: u8,
+        imm8: u8,
+    },
 }
 
 impl Instruction {
@@ -1191,6 +1196,17 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
     }
     if bit(word, 31) {
         return None;
+    }
+    if field(word, 14, 10) == 0b00100 {
+        // cite: armarm FMOV_float_imm#VFPExpandImm
+        if field(word, 9, 5) != 0 {
+            return None;
+        }
+        return Some(Instruction::FloatingPointImmediate {
+            precision,
+            rd,
+            imm8: field(word, 20, 13) as u8,
+        });
     }
     if field(word, 14, 10) == 0b10000 {
         // cite: armarm FMOV_scalar#Operation
@@ -2061,6 +2077,30 @@ mod tests {
                 op: FpConvertOp::FmovToGeneral,
                 rd: 0,
                 rn: 1
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmov_s11_immediate_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e2e100b),
+            Instruction::FloatingPointImmediate {
+                precision: FpPrecision::Single,
+                rd: 11,
+                imm8: 0x70
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmov_d0_immediate_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e6e1000),
+            Instruction::FloatingPointImmediate {
+                precision: FpPrecision::Double,
+                rd: 0,
+                imm8: 0x70
             }
         );
     }
