@@ -68,6 +68,15 @@ node scripts/test_web_page.mjs || fail "browser page display smoke failed"
 echo "validate: cargo test --offline"
 cargo test --offline -- --quiet || fail "test suite did not pass"
 
+echo "validate: ARM64 decoder coverage over the libwmmt text section"
+ARM64_FIXTURE="${WINEDROID_ARM64_FIXTURE:-$HOME/winedroid-fixtures/lib/arm64-v8a/libwmmt.so}"
+if [ -f "$ARM64_FIXTURE" ]; then
+  WINEDROID_ARM64_FIXTURE="$ARM64_FIXTURE" cargo test --offline --lib -- --nocapture decodes_at_least_98_percent \
+    || fail "ARM64 decoder coverage sweep failed"
+else
+  echo "validate: SKIPPED ARM64 decoder coverage sweep, no fixture at $ARM64_FIXTURE (set WINEDROID_ARM64_FIXTURE)" >&2
+fi
+
 echo "validate: UI-dump differ self-test"
 python3 scripts/test_diff_ui_dump.py >/dev/null || fail "scripts/diff_ui_dump.py self-test failed"
 

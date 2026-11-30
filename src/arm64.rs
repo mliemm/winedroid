@@ -68,22 +68,31 @@ mod tests {
 
     const FIXTURE_ENV: &str = "WINEDROID_ARM64_FIXTURE";
 
-    const FIXTURE_CANDIDATES: [&str; 2] = [
-        "lib/arm64-v8a/libwmmt.so",
-        "C:/Users/user/AppData/Local/Temp/wmmt/lib/arm64-v8a/libwmmt.so",
-    ];
+    const FIXTURE_CANDIDATES: [&str; 1] = ["lib/arm64-v8a/libwmmt.so"];
 
     fn fixture() -> Option<Vec<u8>> {
+        let mut tried = Vec::new();
         if let Ok(path) = std::env::var(FIXTURE_ENV) {
-            return std::fs::read(path).ok();
-        }
-        let home = std::env::var("HOME").ok()?;
-        let root = std::path::Path::new(&home).join("winedroid-fixtures");
-        for candidate in FIXTURE_CANDIDATES {
-            if let Ok(data) = std::fs::read(root.join(candidate)) {
-                return Some(data);
+            match std::fs::read(&path) {
+                Ok(data) => return Some(data),
+                Err(_) => tried.push(path),
+            }
+        } else if let Some(root) = std::env::var("HOME")
+            .ok()
+            .map(|home| std::path::Path::new(&home).join("winedroid-fixtures"))
+        {
+            for candidate in FIXTURE_CANDIDATES {
+                let path = root.join(candidate);
+                match std::fs::read(&path) {
+                    Ok(data) => return Some(data),
+                    Err(_) => tried.push(path.display().to_string()),
+                }
             }
         }
+        eprintln!(
+            "skipping: no libwmmt.so fixture, tried {}; set {FIXTURE_ENV}",
+            tried.join(", ")
+        );
         None
     }
 
@@ -186,10 +195,31 @@ mod tests {
             }
         }
         assert!(total > 1_000_000, "fixture text section is {total} words");
+        println!(
+            "arm64 coverage: {decoded} of {total} words decoded, {} undecoded",
+            total - decoded
+        );
         assert!(
             decoded * 100 >= total * 98,
             "decoded {decoded} of {total} words, below the 98 percent floor"
         );
+    }
+
+    #[test]
+    #[ignore = "writes the undecoded word list to WINEDROID_ARM64_DUMP when run explicitly"]
+    fn dumps_the_undecoded_words_to_the_requested_path() {
+        let path = std::env::var("WINEDROID_ARM64_DUMP")
+            .expect("WINEDROID_ARM64_DUMP names the file to write");
+        let data = fixture().expect("the libwmmt.so fixture is readable");
+        let text = text_section(&data).expect("libwmmt.so has a .text section");
+        let mut dump = String::new();
+        for chunk in text.chunks_exact(4) {
+            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if decode(word).is_none() {
+                dump.push_str(&format!("{word:08x}\n"));
+            }
+        }
+        std::fs::write(&path, dump).expect("the dump path is writable");
     }
 
     #[test]
