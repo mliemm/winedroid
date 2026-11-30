@@ -2,6 +2,7 @@ use crate::arm64::decode::{
     decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, FpConvertOp, FpOneSourceOp,
     FpPrecision, FpThreeSourceOp, FpTwoSourceOp, IndexMode, Instruction, LogicalOp, MoveWideOp,
     OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp, VectorCopyOp, VectorImmediateOp,
+    VectorThreeSameOp,
 };
 use crate::arm64::memory::{AddressSpace, Fault};
 use crate::arm64::regs::Registers;
@@ -736,6 +737,49 @@ impl<'a> Interpreter<'a> {
                 };
                 self.registers.write_vector(rd, result);
             }
+            Instruction::VectorThreeSame {
+                q,
+                op,
+                element_bits,
+                rd,
+                rn,
+                rm,
+            } => {
+                let n = self.registers.read_vector(rn);
+                let m = self.registers.read_vector(rm);
+                let d = self.registers.read_vector(rd);
+                let width_mask = if q { u128::MAX } else { u128::from(u64::MAX) };
+                let result = if element_bits == 128 {
+                    let value = match op {
+                        VectorThreeSameOp::And => n & m,
+                        VectorThreeSameOp::Bic => n & !m,
+                        VectorThreeSameOp::Orr => n | m,
+                        VectorThreeSameOp::Orn => n | !m,
+                        VectorThreeSameOp::Eor => n ^ m,
+                        VectorThreeSameOp::Bsl | VectorThreeSameOp::Bit => (n & m) | (!n & d),
+                        VectorThreeSameOp::Bif => (m & !n) | (n & d),
+                        _ => return Err(self.unsupported("AArch64 SIMD three same", "logical")),
+                    };
+                    value & width_mask
+                } else {
+                    let lanes = if q {
+                        128 / u32::from(element_bits)
+                    } else {
+                        64 / u32::from(element_bits)
+                    };
+                    let mut value = 0u128;
+                    for lane in 0..lanes {
+                        let index = lane as u8;
+                        let a = read_lane(n, element_bits, index);
+                        let b = read_lane(m, element_bits, index);
+                        let c = read_lane(d, element_bits, index);
+                        let r = vector_three_same_lane(op, element_bits, a, b, c)?;
+                        write_lane(&mut value, element_bits, index, r);
+                    }
+                    value
+                };
+                self.registers.write_vector(rd, result);
+            }
             Instruction::VectorCopy {
                 q,
                 op,
@@ -1319,6 +1363,142 @@ fn fp_one_source_f64(op: FpOneSourceOp, n: f64) -> f64 {
         FpOneSourceOp::Frinti => n.round_ties_even(),
         FpOneSourceOp::FcvtToDouble | FpOneSourceOp::FcvtToSingle => n,
     }
+}
+
+fn vector_three_same_lane(
+    op: VectorThreeSameOp,
+    element_bits: u8,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> Result<u64, StopReason> {
+    let mask = if element_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << element_bits) - 1
+    };
+    let signed = |value: u64| sign_extend(value, u32::from(element_bits));
+    let result = match op {
+        VectorThreeSameOp::Add => a.wrapping_add(b),
+        VectorThreeSameOp::Sub => a.wrapping_sub(b),
+        VectorThreeSameOp::Cmgt => {
+            if signed(a) > signed(b) {
+                mask
+            } else {
+                0
+            }
+        }
+        VectorThreeSameOp::Cmhi => {
+            if a > b {
+                mask
+            } else {
+                0
+            }
+        }
+        VectorThreeSameOp::Cmtst => {
+            if a & b != 0 {
+                mask
+            } else {
+                0
+            }
+        }
+        VectorThreeSameOp::Cmeq => {
+            if a == b {
+                mask
+            } else {
+                0
+            }
+        }
+        VectorThreeSameOp::Smax => {
+            if signed(a) > signed(b) {
+                a
+            } else {
+                b
+            }
+        }
+        VectorThreeSameOp::Umax => {
+            if a > b {
+                a
+            } else {
+                b
+            }
+        }
+        VectorThreeSameOp::Smin => {
+            if signed(a) < signed(b) {
+                a
+            } else {
+                b
+            }
+        }
+        VectorThreeSameOp::Umin => {
+            if a < b {
+                a
+            } else {
+                b
+            }
+        }
+        VectorThreeSameOp::Sshl | VectorThreeSameOp::Ushl => {
+            let shift = b & u64::from(element_bits - 1);
+            if b & 0x80 != 0 {
+                let amount = u32::from(element_bits) - shift as u32;
+                if amount >= u32::from(element_bits) {
+                    0
+                } else if op == VectorThreeSameOp::Sshl {
+                    (signed(a) >> amount) as u64
+                } else {
+                    a >> amount
+                }
+            } else {
+                a << shift
+            }
+        }
+        VectorThreeSameOp::Sabd => signed(a).abs_diff(signed(b)),
+        VectorThreeSameOp::Uabd => a.abs_diff(b),
+        VectorThreeSameOp::Fadd
+        | VectorThreeSameOp::Fsub
+        | VectorThreeSameOp::Fmul
+        | VectorThreeSameOp::Fdiv
+        | VectorThreeSameOp::Fmla
+        | VectorThreeSameOp::Fmls
+        | VectorThreeSameOp::Fcmge
+        | VectorThreeSameOp::Fcmgt
+        | VectorThreeSameOp::Fabd
+        | VectorThreeSameOp::Frecps => {
+            let (x, y, z) = if element_bits == 64 {
+                (f64::from_bits(a), f64::from_bits(b), f64::from_bits(c))
+            } else {
+                (
+                    f64::from(f32::from_bits(a as u32)),
+                    f64::from(f32::from_bits(b as u32)),
+                    f64::from(f32::from_bits(c as u32)),
+                )
+            };
+            let value = match op {
+                VectorThreeSameOp::Fadd => x + y,
+                VectorThreeSameOp::Fsub => x - y,
+                VectorThreeSameOp::Fmul => x * y,
+                VectorThreeSameOp::Fdiv => x / y,
+                VectorThreeSameOp::Fmla => z + x * y,
+                VectorThreeSameOp::Fmls => z - x * y,
+                VectorThreeSameOp::Fabd => (x - y).abs(),
+                VectorThreeSameOp::Frecps => 2.0 - x * y,
+                VectorThreeSameOp::Fcmge => {
+                    return Ok(if x >= y { mask } else { 0 });
+                }
+                VectorThreeSameOp::Fcmgt => {
+                    return Ok(if x > y { mask } else { 0 });
+                }
+                _ => unreachable!(),
+            };
+            if element_bits == 64 {
+                value.to_bits()
+            } else {
+                u64::from((value as f32).to_bits())
+            }
+        }
+        _ => return Err(StopReason::UnsupportedInstruction { pc: 0, word: 0 }),
+    };
+    Ok(result & mask)
 }
 
 fn read_lane(register: u128, element_bits: u8, index: u8) -> u64 {
@@ -3722,6 +3902,113 @@ mod tests {
             it.registers.write_vector(1, replicate(0xffff_ffff, 32, 4));
             run(it, 0x4e042c20, copy(true, VectorCopyOp::Smov, 32, 0, 0)).unwrap();
             assert_eq!(it.registers.x[0], u64::MAX);
+        });
+    }
+
+    fn three_same(q: bool, op: VectorThreeSameOp, element_bits: u8) -> Instruction {
+        Instruction::VectorThreeSame {
+            q,
+            op,
+            element_bits,
+            rd: 0,
+            rn: 1,
+            rm: 2,
+        }
+    }
+
+    #[test]
+    fn add_vector_words_adds_lane_wise() {
+        with(|it| {
+            it.registers.write_vector(1, replicate(5, 32, 2));
+            it.registers.write_vector(2, replicate(7, 32, 2));
+            run(
+                it,
+                0x0ea08421,
+                three_same(false, VectorThreeSameOp::Add, 32),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(12, 32, 2));
+        });
+    }
+
+    #[test]
+    fn and_vector_bytes_ands_the_whole_register() {
+        with(|it| {
+            it.registers.write_vector(1, u128::MAX);
+            it.registers.write_vector(2, 0x00ff_00ff);
+            run(
+                it,
+                0x4e381c01,
+                three_same(true, VectorThreeSameOp::And, 128),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 0x00ff_00ff);
+        });
+    }
+
+    #[test]
+    fn cmeq_vector_words_sets_all_ones_per_equal_lane() {
+        with(|it| {
+            it.registers.write_vector(1, replicate(9, 32, 2));
+            it.registers.write_vector(2, replicate(9, 32, 2));
+            run(
+                it,
+                0x2ea88c01,
+                three_same(false, VectorThreeSameOp::Cmeq, 32),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0xffff_ffff, 32, 2));
+        });
+    }
+
+    #[test]
+    fn fadd_vector_singles_adds_lane_wise() {
+        with(|it| {
+            it.registers
+                .write_vector(1, replicate(u64::from(1.5f32.to_bits()), 32, 2));
+            it.registers
+                .write_vector(2, replicate(u64::from(2.25f32.to_bits()), 32, 2));
+            run(
+                it,
+                0x0e25d460,
+                three_same(false, VectorThreeSameOp::Fadd, 32),
+            )
+            .unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                replicate(u64::from(3.75f32.to_bits()), 32, 2)
+            );
+        });
+    }
+
+    #[test]
+    fn umax_vector_words_takes_the_unsigned_maximum() {
+        with(|it| {
+            it.registers.write_vector(1, replicate(0xffff_ffff, 32, 2));
+            it.registers.write_vector(2, replicate(1, 32, 2));
+            run(
+                it,
+                0x2eaa640d,
+                three_same(false, VectorThreeSameOp::Umax, 32),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0xffff_ffff, 32, 2));
+        });
+    }
+
+    #[test]
+    fn bsl_selects_bits_from_the_mask() {
+        with(|it| {
+            it.registers.write_vector(0, 0x0f0f);
+            it.registers.write_vector(1, 0xff00);
+            it.registers.write_vector(2, 0x00aa);
+            run(
+                it,
+                0x6e621c25,
+                three_same(true, VectorThreeSameOp::Bsl, 128),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 0x000f);
         });
     }
 }

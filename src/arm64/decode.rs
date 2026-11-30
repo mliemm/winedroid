@@ -242,6 +242,42 @@ pub enum VectorCopyOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorThreeSameOp {
+    And,
+    Bic,
+    Orr,
+    Orn,
+    Eor,
+    Bsl,
+    Bit,
+    Bif,
+    Add,
+    Sub,
+    Cmgt,
+    Cmhi,
+    Cmtst,
+    Cmeq,
+    Smax,
+    Umax,
+    Smin,
+    Umin,
+    Sshl,
+    Ushl,
+    Sabd,
+    Uabd,
+    Fadd,
+    Fsub,
+    Fmul,
+    Fdiv,
+    Fmla,
+    Fmls,
+    Fcmge,
+    Fcmgt,
+    Fabd,
+    Frecps,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpTwoSourceOp {
     Fmul,
     Fdiv,
@@ -548,6 +584,14 @@ pub enum Instruction {
         source_index: u8,
         rd: u8,
         rn: u8,
+    },
+    VectorThreeSame {
+        q: bool,
+        op: VectorThreeSameOp,
+        element_bits: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
     },
 }
 
@@ -1168,9 +1212,185 @@ fn decode_simd_fp(word: u32) -> Option<Instruction> {
         0x1e | 0x9e => decode_fp_data_processing(word),
         0x1f => decode_fp_three_source(word),
         0x0f | 0x2f | 0x4f | 0x6f => decode_vector_immediate(word),
-        0x0e | 0x2e | 0x4e | 0x5e | 0x6e | 0x7e => decode_vector_copy(word),
+        0x0e | 0x2e | 0x4e | 0x5e | 0x6e | 0x7e => {
+            if bit(word, 21) {
+                decode_vector_three_same(word)
+            } else {
+                decode_vector_copy(word)
+            }
+        }
         _ => None,
     }
+}
+
+fn decode_vector_three_same(word: u32) -> Option<Instruction> {
+    // cite: armarm AND_advsimd#Decode
+    // cite: armarm BIC_advsimd_reg#Decode
+    // cite: armarm ORR_advsimd_reg#Decode
+    // cite: armarm ORN_advsimd#Decode
+    // cite: armarm EOR_advsimd#Decode
+    // cite: armarm BSL_advsimd#Decode
+    // cite: armarm BIT_advsimd#Decode
+    // cite: armarm BIF_advsimd#Decode
+    // cite: armarm ADD_advsimd#Decode
+    // cite: armarm SUB_advsimd#Decode
+    // cite: armarm CMGT_advsimd_reg#Decode
+    // cite: armarm CMHI_advsimd#Decode
+    // cite: armarm CMTST_advsimd#Decode
+    // cite: armarm CMEQ_advsimd_reg#Decode
+    // cite: armarm SMAX_advsimd#Decode
+    // cite: armarm UMAX_advsimd#Decode
+    // cite: armarm SMIN_advsimd#Decode
+    // cite: armarm UMIN_advsimd#Decode
+    // cite: armarm SSHL_advsimd#Decode
+    // cite: armarm USHL_advsimd#Decode
+    // cite: armarm SABD_advsimd#Decode
+    // cite: armarm UABD_advsimd#Decode
+    // cite: armarm FADD_advsimd#Decode
+    // cite: armarm FSUB_advsimd#Decode
+    // cite: armarm FMUL_advsimd_vec#Decode
+    // cite: armarm FDIV_advsimd#Decode
+    // cite: armarm FMLA_advsimd_vec#Decode
+    // cite: armarm FMLS_advsimd_vec#Decode
+    // cite: armarm FCMGE_advsimd_reg#Decode
+    // cite: armarm FCMGT_advsimd_reg#Decode
+    // cite: armarm FABD_advsimd#Decode
+    if !bit(word, 21) || !bit(word, 10) {
+        return None;
+    }
+    let q = bit(word, 30);
+    let u = bit(word, 29);
+    let high = bit(word, 23);
+    let low = bit(word, 22);
+    let opcode = field(word, 15, 11);
+    let (op, element_bits) = match opcode {
+        0b00011 => {
+            let op = match (u, high, low) {
+                (false, false, false) => VectorThreeSameOp::And,
+                (false, false, true) => VectorThreeSameOp::Bic,
+                (false, true, false) => VectorThreeSameOp::Orr,
+                (false, true, true) => VectorThreeSameOp::Orn,
+                (true, false, false) => VectorThreeSameOp::Eor,
+                (true, false, true) => VectorThreeSameOp::Bsl,
+                (true, true, false) => VectorThreeSameOp::Bit,
+                (true, true, true) => VectorThreeSameOp::Bif,
+            };
+            (op, 128)
+        }
+        0b10000 => (
+            if u {
+                VectorThreeSameOp::Sub
+            } else {
+                VectorThreeSameOp::Add
+            },
+            8u8 << (u32::from(high) * 2 + u32::from(low)),
+        ),
+        0b00110 => (
+            if u {
+                VectorThreeSameOp::Cmhi
+            } else {
+                VectorThreeSameOp::Cmgt
+            },
+            8u8 << (u32::from(high) * 2 + u32::from(low)),
+        ),
+        0b10001 => (
+            if u {
+                VectorThreeSameOp::Cmeq
+            } else {
+                VectorThreeSameOp::Cmtst
+            },
+            8u8 << (u32::from(high) * 2 + u32::from(low)),
+        ),
+        0b01100 => (
+            if u {
+                VectorThreeSameOp::Umax
+            } else {
+                VectorThreeSameOp::Smax
+            },
+            8u8 << (u32::from(high) * 2 + u32::from(low)),
+        ),
+        0b01101 => (
+            if u {
+                VectorThreeSameOp::Umin
+            } else {
+                VectorThreeSameOp::Smin
+            },
+            8u8 << (u32::from(high) * 2 + u32::from(low)),
+        ),
+        0b01000 => (
+            if u {
+                VectorThreeSameOp::Ushl
+            } else {
+                VectorThreeSameOp::Sshl
+            },
+            8u8 << (u32::from(high) * 2 + u32::from(low)),
+        ),
+        0b01110 => (
+            if u {
+                VectorThreeSameOp::Uabd
+            } else {
+                VectorThreeSameOp::Sabd
+            },
+            8u8 << (u32::from(high) * 2 + u32::from(low)),
+        ),
+        0b11010 => (
+            match (u, high) {
+                (false, false) => VectorThreeSameOp::Fadd,
+                (false, true) => VectorThreeSameOp::Fsub,
+                (true, true) => VectorThreeSameOp::Fabd,
+                (true, false) => return None,
+            },
+            if low { 64 } else { 32 },
+        ),
+        0b11011 => {
+            if high || !u {
+                return None;
+            }
+            (VectorThreeSameOp::Fmul, if low { 64 } else { 32 })
+        }
+        0b11111 => {
+            if high {
+                return None;
+            }
+            let op = if u {
+                VectorThreeSameOp::Fdiv
+            } else {
+                VectorThreeSameOp::Frecps
+            };
+            (op, if low { 64 } else { 32 })
+        }
+        0b11001 => {
+            if u {
+                return None;
+            }
+            let op = if high {
+                VectorThreeSameOp::Fmls
+            } else {
+                VectorThreeSameOp::Fmla
+            };
+            (op, if low { 64 } else { 32 })
+        }
+        0b11100 => {
+            if !u {
+                return None;
+            }
+            let op = if high {
+                VectorThreeSameOp::Fcmgt
+            } else {
+                VectorThreeSameOp::Fcmge
+            };
+            (op, if low { 64 } else { 32 })
+        }
+        _ => return None,
+    };
+    Some(Instruction::VectorThreeSame {
+        q,
+        op,
+        element_bits,
+        rd: reg(word, 0),
+        rn: reg(word, 5),
+        rm: reg(word, 16),
+    })
 }
 
 fn decode_vector_copy(word: u32) -> Option<Instruction> {
@@ -2723,7 +2943,6 @@ mod tests {
             libwmmt(0xd63f0100),
             Instruction::BranchRegister { link: true, rn: 8 }
         );
-        assert_eq!(decode(0x4ea01c00), None);
     }
 
     const FIXTURE: &str = "C:/Users/user/AppData/Local/Temp/wmmt/lib/arm64-v8a/libwmmt.so";
