@@ -2,7 +2,7 @@ use crate::arm64::decode::{
     decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, FpConvertOp, FpOneSourceOp,
     FpPrecision, FpThreeSourceOp, FpTwoSourceOp, IndexMode, Instruction, LogicalOp, MoveWideOp,
     OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp, VectorCopyOp, VectorImmediateOp,
-    VectorThreeSameOp,
+    VectorShiftOp, VectorThreeSameOp,
 };
 use crate::arm64::memory::{AddressSpace, Fault};
 use crate::arm64::regs::Registers;
@@ -736,6 +736,60 @@ impl<'a> Interpreter<'a> {
                     _ => value,
                 };
                 self.registers.write_vector(rd, result);
+            }
+            Instruction::VectorShift {
+                q,
+                op,
+                element_bits,
+                shift,
+                rd,
+                rn,
+            } => {
+                let n = self.registers.read_vector(rn);
+                let d = self.registers.read_vector(rd);
+                let widening = matches!(op, VectorShiftOp::Sshll | VectorShiftOp::Ushll);
+                let result_bits = if widening {
+                    element_bits * 2
+                } else {
+                    element_bits
+                };
+                let lanes = if q {
+                    128 / u32::from(result_bits)
+                } else {
+                    64 / u32::from(result_bits)
+                };
+                let mut value = 0u128;
+                for lane in 0..lanes {
+                    let index = lane as u8;
+                    let source_index = if widening && q {
+                        index + lanes as u8
+                    } else {
+                        index
+                    };
+                    let a = read_lane(n, element_bits, source_index);
+                    let c = read_lane(d, result_bits, index);
+                    let r = match op {
+                        VectorShiftOp::Sshr => {
+                            (sign_extend(a, u32::from(element_bits)) >> shift) as u64
+                        }
+                        VectorShiftOp::Ushr => a >> shift,
+                        VectorShiftOp::Shl => a << shift,
+                        VectorShiftOp::Sshll => {
+                            (sign_extend(a, u32::from(element_bits)) << shift) as u64
+                        }
+                        VectorShiftOp::Ushll => a << shift,
+                        VectorShiftOp::Usra => c.wrapping_add(a >> shift),
+                        VectorShiftOp::Sri => {
+                            let low_mask = (1u64 << shift) - 1;
+                            (c & low_mask) | ((a >> shift) << shift)
+                        }
+                    };
+                    write_lane(&mut value, result_bits, index, r);
+                }
+                self.registers.write_vector(rd, value);
+            }
+            Instruction::Udf { .. } => {
+                return Err(self.unsupported("AArch64 instruction", "UDF"));
             }
             Instruction::VectorThreeSame {
                 q,

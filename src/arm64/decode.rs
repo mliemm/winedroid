@@ -232,6 +232,17 @@ pub enum VectorImmediateOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorShiftOp {
+    Sshr,
+    Ushr,
+    Shl,
+    Sshll,
+    Ushll,
+    Usra,
+    Sri,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorCopyOp {
     DupGeneral,
     DupElement,
@@ -593,6 +604,17 @@ pub enum Instruction {
         rn: u8,
         rm: u8,
     },
+    VectorShift {
+        q: bool,
+        op: VectorShiftOp,
+        element_bits: u8,
+        shift: u8,
+        rd: u8,
+        rn: u8,
+    },
+    Udf {
+        imm16: u16,
+    },
 }
 
 impl Instruction {
@@ -687,6 +709,12 @@ fn decode_bit_mask(n: bool, imms: u8, immr: u8, sf: bool) -> Option<u64> {
 }
 
 pub fn decode(word: u32) -> Option<Instruction> {
+    // cite: armarm UDF_perm_undef#Decode
+    if field(word, 31, 16) == 0 {
+        return Some(Instruction::Udf {
+            imm16: field(word, 15, 0) as u16,
+        });
+    }
     let op0 = field(word, 28, 25);
     match op0 {
         0b1000 | 0b1001 => decode_data_processing_immediate(word),
@@ -1211,7 +1239,13 @@ fn decode_simd_fp(word: u32) -> Option<Instruction> {
     match field(word, 31, 24) {
         0x1e | 0x9e => decode_fp_data_processing(word),
         0x1f => decode_fp_three_source(word),
-        0x0f | 0x2f | 0x4f | 0x6f => decode_vector_immediate(word),
+        0x0f | 0x2f | 0x4f | 0x6f => {
+            if field(word, 23, 19) == 0 {
+                decode_vector_immediate(word)
+            } else {
+                decode_vector_shift(word)
+            }
+        }
         0x0e | 0x2e | 0x4e | 0x5e | 0x6e | 0x7e => {
             if bit(word, 21) {
                 decode_vector_three_same(word)
@@ -1390,6 +1424,48 @@ fn decode_vector_three_same(word: u32) -> Option<Instruction> {
         rd: reg(word, 0),
         rn: reg(word, 5),
         rm: reg(word, 16),
+    })
+}
+
+fn decode_vector_shift(word: u32) -> Option<Instruction> {
+    // cite: armarm SSHR_advsimd#Decode
+    // cite: armarm USHR_advsimd#Decode
+    // cite: armarm SHL_advsimd#Decode
+    // cite: armarm SSHLL_advsimd#Decode
+    // cite: armarm USHLL_advsimd#Decode
+    // cite: armarm USRA_advsimd#Decode
+    // cite: armarm SRI_advsimd#Decode
+    if bit(word, 23) || !bit(word, 10) {
+        return None;
+    }
+    let immh = field(word, 22, 19) as u8;
+    if immh == 0 {
+        return None;
+    }
+    let immb = field(word, 18, 16) as u8;
+    let size = 7 - immh.leading_zeros() as u8;
+    let element_bits = 8u8 << size;
+    let amount = (immh << 3) | immb;
+    let shift = amount - (8u8 << size);
+    let q = bit(word, 30);
+    let u = bit(word, 29);
+    let op = match (u, field(word, 15, 11)) {
+        (false, 0b00000) => VectorShiftOp::Sshr,
+        (true, 0b00000) => VectorShiftOp::Ushr,
+        (false, 0b01010) => VectorShiftOp::Shl,
+        (false, 0b10100) => VectorShiftOp::Sshll,
+        (true, 0b10100) => VectorShiftOp::Ushll,
+        (true, 0b00010) => VectorShiftOp::Usra,
+        (true, 0b01000) => VectorShiftOp::Sri,
+        _ => return None,
+    };
+    Some(Instruction::VectorShift {
+        q,
+        op,
+        element_bits,
+        shift,
+        rd: reg(word, 0),
+        rn: reg(word, 5),
     })
 }
 
@@ -2502,6 +2578,26 @@ mod tests {
         assert_eq!(decode(0x9e210410), None);
         assert_eq!(decode(0x9e622820), None);
         assert_eq!(decode(0x9f000000), None);
+    }
+
+    #[test]
+    fn decodes_udf_from_the_permanently_undefined_encoding() {
+        assert_eq!(decode(0x00000000), Some(Instruction::Udf { imm16: 0 }));
+    }
+
+    #[test]
+    fn decodes_ushll_v6_4s_v4_4h_0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x2f10a486),
+            Instruction::VectorShift {
+                q: false,
+                op: VectorShiftOp::Ushll,
+                element_bits: 16,
+                shift: 0,
+                rd: 6,
+                rn: 4
+            }
+        );
     }
 
     #[test]
