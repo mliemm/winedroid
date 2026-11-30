@@ -11,7 +11,7 @@ FRAMEWORKS_BASE_PATHS=(core/java core/jni core/res graphics/java libs/androidfw 
 
 LIBCORE_PATHS=(ojluni/src/main luni/src/main json/src/main)
 
-ART_PATHS=(runtime libdexfile compiler libartbase libelffile libprofile openjdkjvmti)
+ART_PATHS=(runtime libdexfile compiler libartbase libelffile libprofile openjdkjvmti disassembler)
 
 DALVIK_PATHS=(docs opcode-gen)
 

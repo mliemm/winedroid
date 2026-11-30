@@ -154,45 +154,76 @@ impl DexProgram {
                 "preference click target has no class descriptor\npreference key: {preference_key}"
             )));
         };
-        let mut resolved = None;
-        for name in ["performClick", "l"] {
-            let method = DexMethodId {
-                class_descriptor: class_descriptor.clone(),
-                name: name.to_owned(),
-                proto: crate::dex::DexProto {
-                    shorty: "V".to_owned(),
-                    return_type: "V".to_owned(),
-                    parameters: Vec::new(),
-                },
-            };
-            resolved = self.resolve_exact_method_in_class_hierarchy(&class_descriptor, &method)?;
-            if resolved.is_some() {
-                break;
+        let dialog_count = self.runtime.borrow().active_dialog_overlays.len();
+        let activity_count = self.runtime.borrow().activity_stack.len();
+        let host_action_count = self.runtime.borrow().host_actions.len();
+        let snapshot_before = self.preference_snapshot();
+        let mut tried_methods = vec!["performClick".to_owned()];
+
+        let perform_click = DexMethodId {
+            class_descriptor: class_descriptor.clone(),
+            name: "performClick".to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: "V".to_owned(),
+                return_type: "V".to_owned(),
+                parameters: Vec::new(),
+            },
+        };
+        let resolved =
+            self.resolve_exact_method_in_class_hierarchy(&class_descriptor, &perform_click)?;
+        match resolved {
+            Some(resolved) => {
+                self.execute_preference_click_method(&resolved, &preference, depth)?;
+            }
+            None => {
+                tried_methods.extend(self.dispatch_preference_click(
+                    &preference,
+                    &class_descriptor,
+                    depth,
+                )?);
             }
         }
-        let Some(resolved) = resolved else {
-            return Err(WinedroidError::new(format!(
-                "Preference click method was not found\nclass: {class_descriptor}\nnext missing primitive: AndroidX Preference click dispatch"
-            )));
-        };
-        let dialog_count = self.runtime.borrow().active_dialog_overlays.len();
-        let result = self.execute_method(None, &resolved, Some(&[preference]), depth + 1)?;
+
+        self.show_list_preference_dialog_if_needed(
+            preference_key,
+            &class_descriptor,
+            dialog_count,
+        )?;
+        self.show_edit_text_preference_dialog_if_needed(
+            preference_key,
+            &class_descriptor,
+            dialog_count,
+        )?;
+
+        if self.preference_click_produced_effect(
+            dialog_count,
+            activity_count,
+            host_action_count,
+            &snapshot_before,
+        ) {
+            return Ok(1);
+        }
+
+        let primitive = "AndroidX Preference click dispatch";
+        let message = format!(
+            "FIXME: preference click reached no Intent start\npreference key: {preference_key}\nclass: {class_descriptor}\nmethods tried: {}\nnext missing primitive: {primitive}",
+            tried_methods.join(", ")
+        );
+        crate::missing::record(primitive, &message);
+
+        Err(WinedroidError::new(message))
+    }
+
+    fn execute_preference_click_method(
+        &self,
+        resolved: &Rc<ResolvedMethod>,
+        preference: &DexValue,
+        depth: usize,
+    ) -> Result<()> {
+        let result = self.execute_method(None, resolved, Some(&[preference.clone()]), depth + 1)?;
 
         match result {
-            DexExecutionResult::Void => {
-                self.show_list_preference_dialog_if_needed(
-                    preference_key,
-                    &class_descriptor,
-                    dialog_count,
-                )?;
-                self.show_edit_text_preference_dialog_if_needed(
-                    preference_key,
-                    &class_descriptor,
-                    dialog_count,
-                )?;
-
-                Ok(1)
-            }
+            DexExecutionResult::Void => Ok(()),
             DexExecutionResult::Int(_)
             | DexExecutionResult::Value(_)
             | DexExecutionResult::Throw(_) => Err(WinedroidError::new(
@@ -205,6 +236,201 @@ impl DexProgram {
                 ))
             }
         }
+    }
+
+    // cite: frameworks-base Preference.java#performClick, onClick, mOnClickListener, mIntent
+    fn dispatch_preference_click(
+        &self,
+        preference: &DexValue,
+        class_descriptor: &str,
+        depth: usize,
+    ) -> Result<Vec<String>> {
+        let mut tried_methods = Vec::new();
+
+        for name in ["onClick", "l"] {
+            let onClick = DexMethodId {
+                class_descriptor: class_descriptor.to_owned(),
+                name: name.to_owned(),
+                proto: crate::dex::DexProto {
+                    shorty: "V".to_owned(),
+                    return_type: "V".to_owned(),
+                    parameters: Vec::new(),
+                },
+            };
+            let Some(resolved) =
+                self.resolve_exact_method_in_class_hierarchy(class_descriptor, &onClick)?
+            else {
+                continue;
+            };
+            tried_methods.push(name.to_owned());
+            self.execute_preference_click_method(&resolved, preference, depth)?;
+            break;
+        }
+
+        if let Some(listener) = self.preference_click_listener(preference) {
+            if let Some(resolved) = self.resolve_preference_click_listener(&listener)? {
+                tried_methods.push("onPreferenceClick".to_owned());
+                if self
+                    .execute_preference_click_listener(&resolved, &listener, preference, depth)?
+                {
+                    return Ok(tried_methods);
+                }
+            }
+        }
+
+        if let Some(intent) = self.preference_click_intent(preference) {
+            tried_methods.push("mIntent".to_owned());
+            self.start_preference_click_intent(&intent, depth)?;
+        }
+
+        Ok(tried_methods)
+    }
+
+    fn preference_click_listener(&self, preference: &DexValue) -> Option<DexValue> {
+        let runtime = self.runtime.borrow();
+        let owner_key = map_identity_key(preference);
+
+        preference_field_value(
+            &runtime,
+            &owner_key,
+            &[
+                "Landroidx/preference/Preference;.mOnClickListener:Landroidx/preference/Preference$OnPreferenceClickListener;",
+                "Landroidx/preference/Preference;.e:Lj0/m;",
+            ],
+        )
+        .filter(|value| !matches!(value, DexValue::Null))
+        .cloned()
+    }
+
+    fn preference_click_intent(&self, preference: &DexValue) -> Option<DexValue> {
+        let runtime = self.runtime.borrow();
+        let owner_key = map_identity_key(preference);
+
+        preference_field_value(
+            &runtime,
+            &owner_key,
+            &[
+                "Landroidx/preference/Preference;.mIntent:Landroid/content/Intent;",
+                "Landroidx/preference/Preference;.l:Landroid/content/Intent;",
+            ],
+        )
+        .filter(|value| !matches!(value, DexValue::Null))
+        .cloned()
+    }
+
+    fn resolve_preference_click_listener(
+        &self,
+        listener: &DexValue,
+    ) -> Result<Option<Rc<ResolvedMethod>>> {
+        let Some(listener_descriptor) = value_class_descriptor(listener).map(str::to_owned) else {
+            return Ok(None);
+        };
+        let on_preference_click = DexMethodId {
+            class_descriptor: listener_descriptor.clone(),
+            name: "onPreferenceClick".to_owned(),
+            proto: crate::dex::DexProto {
+                shorty: "LZ".to_owned(),
+                return_type: "Z".to_owned(),
+                parameters: vec!["Landroidx/preference/Preference;".to_owned()],
+            },
+        };
+        if let Some(resolved) = self
+            .resolve_exact_method_in_class_hierarchy(&listener_descriptor, &on_preference_click)?
+        {
+            return Ok(Some(resolved));
+        }
+
+        let Some(loaded_class) = self.load_class(&listener_descriptor) else {
+            return Ok(None);
+        };
+        let dex_file = &self.dex_files[loaded_class.dex_file_index];
+        let mut candidates = Vec::new();
+        for method in loaded_class
+            .class_def
+            .direct_methods
+            .iter()
+            .chain(loaded_class.class_def.virtual_methods.iter())
+        {
+            let Ok(method_id) = dex_file.method(method.method_index) else {
+                continue;
+            };
+            if method_id.proto.parameters != ["Landroidx/preference/Preference;"] {
+                continue;
+            }
+            if !matches!(method_id.proto.return_type.as_str(), "Z" | "V") {
+                continue;
+            }
+            candidates.push(method_id.clone());
+        }
+        if candidates.len() != 1 {
+            return Ok(None);
+        }
+
+        self.resolve_exact_method(&candidates[0])
+    }
+
+    fn execute_preference_click_listener(
+        &self,
+        resolved: &Rc<ResolvedMethod>,
+        listener: &DexValue,
+        preference: &DexValue,
+        depth: usize,
+    ) -> Result<bool> {
+        let result = self.execute_method(
+            None,
+            resolved,
+            Some(&[listener.clone(), preference.clone()]),
+            depth + 1,
+        )?;
+
+        match result {
+            DexExecutionResult::Void => Ok(true),
+            DexExecutionResult::Int(value) => Ok(value != 0),
+            DexExecutionResult::Value(_) | DexExecutionResult::Throw(_) => Err(
+                WinedroidError::new("Preference click listener did not complete normally"),
+            ),
+            DexExecutionResult::Parked(execution) => {
+                self.discard_parked_execution(&execution);
+                Err(WinedroidError::new(
+                    "Preference click listener did not complete normally",
+                ))
+            }
+        }
+    }
+
+    fn start_preference_click_intent(&self, intent: &DexValue, depth: usize) -> Result<()> {
+        let context = self.active_activity_receiver().unwrap_or(DexValue::Null);
+        let invocation = DexInvocation {
+            kind: DexInvokeKind::Virtual,
+            range: false,
+            method_index: 0,
+            argument_registers: Default::default(),
+            arguments: vec![context, intent.clone()].into_iter().collect(),
+        };
+
+        self.start_activity_from_intent(&invocation, depth + 1)
+    }
+
+    fn preference_click_produced_effect(
+        &self,
+        dialog_count: usize,
+        activity_count: usize,
+        host_action_count: usize,
+        snapshot_before: &[DexPreferenceSnapshot],
+    ) -> bool {
+        let runtime = self.runtime.borrow();
+        if runtime.active_dialog_overlays.len() != dialog_count {
+            return true;
+        }
+        if runtime.activity_stack.len() != activity_count {
+            return true;
+        }
+        if runtime.host_actions.len() != host_action_count {
+            return true;
+        }
+        drop(runtime);
+
+        self.preference_snapshot() != snapshot_before
     }
 
     fn preference_value(&self, preference_key: &str) -> Option<DexValue> {
@@ -4185,4 +4411,144 @@ pub(in crate::dex_run) fn application_callbacks_run_first(method_name: &str) -> 
             method_name,
             "onActivityCreated" | "onActivityStarted" | "onActivityResumed"
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preference_group_with_child(
+        preference_class_descriptor: &str,
+        preference_key: &str,
+    ) -> (DexProgram, DexValue) {
+        let program = DexProgram::new(Vec::new());
+        let group = DexValue::Object(DexObjectRef {
+            id: 1,
+            class_descriptor: Rc::from("Landroidx/preference/PreferenceGroup;"),
+        });
+        let children = DexValue::Object(DexObjectRef {
+            id: 2,
+            class_descriptor: Rc::from("Ljava/util/ArrayList;"),
+        });
+        let preference = DexValue::Object(DexObjectRef {
+            id: 3,
+            class_descriptor: Rc::from(preference_class_descriptor),
+        });
+        program.write_stored_instance_field(
+            &group,
+            &DexFieldId {
+                class_descriptor: "Landroidx/preference/PreferenceGroup;".to_owned(),
+                type_descriptor: "Ljava/util/List;".to_owned(),
+                name: "mPreferences".to_owned(),
+            },
+            children.clone(),
+        );
+        program
+            .runtime
+            .borrow_mut()
+            .list_entries
+            .insert(map_identity_key(&children), vec![preference.clone()]);
+        program.write_stored_instance_field(
+            &preference,
+            &DexFieldId {
+                class_descriptor: "Landroidx/preference/Preference;".to_owned(),
+                type_descriptor: "Ljava/lang/String;".to_owned(),
+                name: "mKey".to_owned(),
+            },
+            DexValue::String(Rc::from(preference_key)),
+        );
+
+        (program, preference)
+    }
+
+    fn web_intent(program: &DexProgram, url: &str) -> DexValue {
+        let intent = DexValue::Object(DexObjectRef {
+            id: 10,
+            class_descriptor: Rc::from("Landroid/content/Intent;"),
+        });
+        let uri = DexValue::Object(DexObjectRef {
+            id: 11,
+            class_descriptor: Rc::from("Landroid/net/Uri;"),
+        });
+        program.write_stored_instance_field(
+            &intent,
+            &intent_action_field(),
+            DexValue::String(Rc::from(ANDROID_INTENT_ACTION_VIEW)),
+        );
+        program.write_stored_instance_field(&intent, &intent_data_uri_field(), uri.clone());
+        program.write_stored_instance_field(
+            &uri,
+            &uri_string_field(),
+            DexValue::String(Rc::from(url)),
+        );
+
+        intent
+    }
+
+    // cite: frameworks-base Preference.java#performClick, mIntent
+    #[test]
+    fn preference_click_starts_the_preference_intent() {
+        let (program, preference) =
+            preference_group_with_child("Landroidx/preference/Preference;", "pref_intent");
+        let intent = web_intent(&program, "https://example.com/preference");
+        program.write_stored_instance_field(
+            &preference,
+            &DexFieldId {
+                class_descriptor: "Landroidx/preference/Preference;".to_owned(),
+                type_descriptor: "Landroid/content/Intent;".to_owned(),
+                name: "mIntent".to_owned(),
+            },
+            intent,
+        );
+
+        let handled = program
+            .perform_preference_click(&map_identity_key(&preference), 0)
+            .expect("a Preference with an Intent should start it");
+
+        assert_eq!(handled, 1);
+        assert_eq!(
+            program.take_host_actions(),
+            vec![DexHostAction::OpenBrowser {
+                url: "https://example.com/preference".to_owned(),
+            }]
+        );
+    }
+
+    // cite: frameworks-base Preference.java#performClick, mIntent
+    #[test]
+    fn preference_click_without_an_intent_records_the_missing_dispatch() {
+        let (program, preference) =
+            preference_group_with_child("Landroidx/preference/Preference;", "pref_no_intent");
+
+        let error = program
+            .perform_preference_click(&map_identity_key(&preference), 0)
+            .expect_err("a Preference without an Intent must not report success");
+
+        assert!(
+            error
+                .to_string()
+                .contains("AndroidX Preference click dispatch"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("class: Landroidx/preference/Preference;"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("methods tried: performClick"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("preference key: "),
+            "the error must name the preference that could not be dispatched: {error}"
+        );
+        assert!(
+            crate::missing::recorded_entries()
+                .iter()
+                .any(|entry| entry.primitive == "AndroidX Preference click dispatch"),
+            "the missing dispatch must be recorded"
+        );
+    }
 }

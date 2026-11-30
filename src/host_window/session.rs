@@ -40,6 +40,7 @@ thread_local! {
     pub(in crate::host_window) static ACTIVE_RENDER_IDENTITY: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     pub(in crate::host_window) static ACTIVE_RENDER_SCROLL_Y: RefCell<i32> = const { RefCell::new(0) };
     pub(in crate::host_window) static ACTIVE_DIALOG_ITEM_SCROLL_OFFSET: RefCell<usize> = const { RefCell::new(0) };
+    pub(in crate::host_window) static ACTIVE_VIEW_SCROLL_OFFSETS: RefCell<Vec<(crate::host_window::ActivityRect, i32)>> = const { RefCell::new(Vec::new()) };
     pub(in crate::host_window) static PENDING_RENDER_SCROLL_Y: RefCell<Option<i32>> = const { RefCell::new(None) };
     pub(in crate::host_window) static LAST_CLICK_RESULT: RefCell<Option<NativeClickResult>> = const { RefCell::new(None) };
     pub(in crate::host_window) static PENDING_IDLE_SURFACE_REFRESHES: Cell<usize> = const { Cell::new(0) };
@@ -204,6 +205,7 @@ impl ActiveRenderSurfaceGuard {
             *scroll_y.borrow_mut() = 0;
         });
         reset_active_dialog_item_scroll();
+        reset_active_view_scroll();
         PENDING_RENDER_SCROLL_Y.with(|scroll_y| {
             let initial_scroll_y = initial_scroll_y.max(0);
             *scroll_y.borrow_mut() = (initial_scroll_y > 0).then_some(initial_scroll_y);
@@ -222,6 +224,7 @@ impl Drop for ActiveRenderSurfaceGuard {
             *scroll_y.borrow_mut() = 0;
         });
         reset_active_dialog_item_scroll();
+        reset_active_view_scroll();
         PENDING_RENDER_SCROLL_Y.with(|scroll_y| {
             *scroll_y.borrow_mut() = None;
         });
@@ -278,6 +281,7 @@ pub(in crate::host_window) fn install_render_surface_state(
         *active_surface.borrow_mut() = Some(surface);
     });
     reset_active_dialog_item_scroll();
+    reset_active_view_scroll();
     reconcile_active_render_scroll(request.height);
     reconcile_active_dialog_item_scroll(request.width, request.height);
     Ok(())
@@ -437,6 +441,11 @@ pub(in crate::host_window) fn scrolled_render_surface(
     let mut scrolled = surface.clone();
 
     for element in &mut scrolled.text_elements {
+        if let Some(offset) = element.clip.and_then(active_view_scroll_offset) {
+            element.y = element.y.saturating_add(offset);
+            continue;
+        }
+
         if !is_scrollable_render_element(element) {
             continue;
         }
@@ -481,6 +490,155 @@ pub(in crate::host_window) fn adjust_active_render_scroll(
             RenderScrollResult::ConsumedChanged
         })
     })
+}
+
+pub(in crate::host_window) fn adjust_active_view_scroll(
+    delta_y: i32,
+    point: (f64, f64),
+    surface_width: u32,
+    surface_height: u32,
+) -> RenderScrollResult {
+    let Some((x, y)) = render_hit_point(point, surface_width, surface_height) else {
+        return RenderScrollResult::NotConsumed;
+    };
+
+    ACTIVE_RENDER_SURFACE.with(|surface| {
+        let surface = surface.borrow();
+        let Some(surface) = surface.as_ref() else {
+            return RenderScrollResult::NotConsumed;
+        };
+        let Some(container) = view_scroll_container_at(surface, (x, y)) else {
+            return RenderScrollResult::NotConsumed;
+        };
+        let Some((min_offset, max_offset)) = view_scroll_offset_range(surface, container) else {
+            return RenderScrollResult::NotConsumed;
+        };
+        if min_offset == max_offset {
+            return RenderScrollResult::ConsumedUnchanged;
+        }
+
+        ACTIVE_VIEW_SCROLL_OFFSETS.with(|offsets| {
+            let mut offsets = offsets.borrow_mut();
+            let current = offsets
+                .iter()
+                .find(|(rect, _)| *rect == container)
+                .map(|(_, offset)| *offset)
+                .unwrap_or(0);
+            let next = current.saturating_add(delta_y).clamp(min_offset, max_offset);
+            if next == current {
+                return RenderScrollResult::ConsumedUnchanged;
+            }
+
+            match offsets.iter_mut().find(|(rect, _)| *rect == container) {
+                Some((_, offset)) => *offset = next,
+                None => offsets.push((container, next)),
+            }
+            crate::trace::event(
+                "click",
+                format!("Host renderer view scroll offset y: {next}"),
+            );
+            crate::missing::record(
+                "View.scrollBy",
+                &format!(
+                    "host projection scrolled the view under {x}:{y} to offset {next}; the guest view tree did not scroll"
+                ),
+            );
+            RenderScrollResult::ConsumedChanged
+        })
+    })
+}
+
+fn view_scroll_container_at(
+    surface: &ActivitySurfaceState,
+    point: (u32, u32),
+) -> Option<crate::host_window::ActivityRect> {
+    let mut container: Option<crate::host_window::ActivityRect> = None;
+    for element in &surface.text_elements {
+        let Some(clip) = element.clip else {
+            continue;
+        };
+        if !clip.contains_host_point(point.0, point.1) {
+            continue;
+        }
+
+        let area = u64::from(clip.width).saturating_mul(u64::from(clip.height));
+        let replace = match container {
+            None => true,
+            Some(current) => {
+                area < u64::from(current.width).saturating_mul(u64::from(current.height))
+            }
+        };
+        if replace {
+            container = Some(clip);
+        }
+    }
+
+    container
+}
+
+fn view_scroll_content_extent(
+    surface: &ActivitySurfaceState,
+    container: crate::host_window::ActivityRect,
+) -> Option<(i32, i32)> {
+    let mut top: Option<i32> = None;
+    let mut bottom: Option<i32> = None;
+    for element in &surface.text_elements {
+        if element.clip != Some(container) {
+            continue;
+        }
+
+        let element_top = element.y;
+        let element_bottom = element
+            .y
+            .saturating_add(i32::try_from(element.height).unwrap_or(i32::MAX));
+        top = Some(top.map_or(element_top, |current| current.min(element_top)));
+        bottom = Some(bottom.map_or(element_bottom, |current| current.max(element_bottom)));
+    }
+
+    Some((top?, bottom?))
+}
+
+fn view_scroll_offset_range(
+    surface: &ActivitySurfaceState,
+    container: crate::host_window::ActivityRect,
+) -> Option<(i32, i32)> {
+    let (content_top, content_bottom) = view_scroll_content_extent(surface, container)?;
+    let clip_top = i32::try_from(container.y).unwrap_or(i32::MAX);
+    let clip_bottom = clip_top.saturating_add(i32::try_from(container.height).unwrap_or(i32::MAX));
+    let min_offset = content_top.saturating_sub(clip_top).min(0);
+    let max_offset = content_bottom.saturating_sub(clip_bottom).max(0);
+
+    Some((min_offset, max_offset))
+}
+
+fn active_view_scroll_offset(container: crate::host_window::ActivityRect) -> Option<i32> {
+    ACTIVE_VIEW_SCROLL_OFFSETS.with(|offsets| {
+        offsets
+            .borrow()
+            .iter()
+            .find(|(rect, _)| *rect == container)
+            .map(|(_, offset)| *offset)
+    })
+}
+
+fn reconcile_active_view_scroll(surface: &ActivitySurfaceState) {
+    ACTIVE_VIEW_SCROLL_OFFSETS.with(|offsets| {
+        let mut offsets = offsets.borrow_mut();
+        offsets.retain_mut(|(container, offset)| {
+            let Some((min_offset, max_offset)) = view_scroll_offset_range(surface, *container)
+            else {
+                return false;
+            };
+            *offset = (*offset).clamp(min_offset, max_offset);
+            true
+        });
+    });
+}
+
+pub(in crate::host_window) fn reset_active_view_scroll() {
+    ACTIVE_VIEW_SCROLL_OFFSETS.with(|offsets| {
+        offsets.borrow_mut().clear();
+    });
 }
 
 pub(in crate::host_window) fn adjust_active_dialog_item_scroll(
@@ -1338,6 +1496,15 @@ pub(in crate::host_window) fn scroll_active_surface(
         RenderScrollResult::NotConsumed => {}
     }
 
+    match adjust_active_view_scroll(delta_y, point, surface_width, surface_height) {
+        RenderScrollResult::ConsumedChanged => {
+            host.request_redraw();
+            return true;
+        }
+        RenderScrollResult::ConsumedUnchanged => return false,
+        RenderScrollResult::NotConsumed => {}
+    }
+
     match adjust_active_render_scroll(delta_y, surface_height) {
         RenderScrollResult::ConsumedChanged => {
             host.request_redraw();
@@ -1581,6 +1748,11 @@ pub(in crate::host_window) fn apply_refreshed_surface(
     })?;
     reconcile_active_render_scroll(surface_height);
     reconcile_active_dialog_item_scroll(surface_width, surface_height);
+    ACTIVE_RENDER_SURFACE.with(|surface| {
+        if let Some(surface) = surface.borrow().as_ref() {
+            reconcile_active_view_scroll(surface);
+        }
+    });
     dump_active_render_surface_if_requested()?;
 
     Ok(refresh)
@@ -4485,6 +4657,7 @@ mod render_scroll_tests {
             *scroll_y.borrow_mut() = 0;
         });
         reset_active_dialog_item_scroll();
+        reset_active_view_scroll();
         PENDING_RENDER_SCROLL_Y.with(|scroll_y| {
             *scroll_y.borrow_mut() = None;
         });

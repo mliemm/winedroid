@@ -13,6 +13,7 @@ const MOTION_EVENT_PRESSURE_TOUCH: f32 = 1.0;
 const MOTION_EVENT_SOURCE_TOUCHSCREEN: i32 = 0x0000_1002;
 const SYNTHETIC_TAP_DURATION_MILLIS: i64 = 16;
 const ACTION_BAR_OVERFLOW_TOGGLE_ID: i32 = 0x6fff_fffe;
+const CLASSIC_TOUCH_GEOMETRY_PRIMITIVE: &str = "classic View touch target geometry";
 
 impl DexProgram {
     pub(in crate::dex_run) fn write_view_listener_field(
@@ -452,8 +453,12 @@ impl DexProgram {
             depth,
         )?;
 
-        if !self.runtime_view_root_attached(&root_view_key) {
-            return Ok(i32::from(handled_down != 0));
+        if !self.touch_target_attached(&root, root_view_key.as_deref()) {
+            return Ok(self.finish_touch_dispatch(
+                &root,
+                root_view_key.as_deref(),
+                i32::from(handled_down != 0),
+            ));
         }
 
         // cite: frameworks-base MotionEvent.java#getDownTime, getEventTime
@@ -490,7 +495,11 @@ impl DexProgram {
             depth,
         )?;
 
-        Ok(i32::from(handled_down != 0 || handled_up != 0))
+        Ok(self.finish_touch_dispatch(
+            &root,
+            root_view_key.as_deref(),
+            i32::from(handled_down != 0 || handled_up != 0),
+        ))
     }
 
     pub(in crate::dex_run) fn perform_runtime_view_swipe(
@@ -534,8 +543,12 @@ impl DexProgram {
 
         // cite: frameworks-base MotionEvent.java#ACTION_MOVE, getDownTime, getEventTime
         for step in 1..=steps {
-            if !self.runtime_view_root_attached(&root_view_key) {
-                return Ok(i32::from(handled != 0));
+            if !self.touch_target_attached(&root, root_view_key.as_deref()) {
+                return Ok(self.finish_touch_dispatch(
+                    &root,
+                    root_view_key.as_deref(),
+                    i32::from(handled != 0),
+                ));
             }
 
             let progress = step as f32 / steps as f32;
@@ -554,8 +567,12 @@ impl DexProgram {
             handled |= handled_move;
         }
 
-        if !self.runtime_view_root_attached(&root_view_key) {
-            return Ok(i32::from(handled != 0));
+        if !self.touch_target_attached(&root, root_view_key.as_deref()) {
+            return Ok(self.finish_touch_dispatch(
+                &root,
+                root_view_key.as_deref(),
+                i32::from(handled != 0),
+            ));
         }
 
         let up_time = self.advance_runtime_uptime(down_time.saturating_add(duration_millis));
@@ -569,18 +586,25 @@ impl DexProgram {
             depth,
         )?;
 
-        Ok(i32::from(handled != 0 || handled_up != 0))
+        Ok(self.finish_touch_dispatch(
+            &root,
+            root_view_key.as_deref(),
+            i32::from(handled != 0 || handled_up != 0),
+        ))
     }
 
-    fn resolve_runtime_touch_target(&self, x: f32, y: f32) -> Result<(DexValue, String, f32, f32)> {
+    fn resolve_runtime_touch_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Result<(DexValue, Option<String>, f32, f32)> {
         let runtime = self.runtime.borrow();
-        let root = runtime.runtime_view_roots.last().ok_or_else(|| {
-            WinedroidError::new(
-                "runtime touch dispatch has no runtime View root\nnext missing primitive: runtime ViewRoot touch target",
-            )
-        })?;
+        let Some(root) = runtime.runtime_view_roots.last().cloned() else {
+            drop(runtime);
+            return self.resolve_classic_touch_target(x, y);
+        };
 
-        let view = runtime_view_root_value(root).ok_or_else(|| {
+        let view = runtime_view_root_value(&root).ok_or_else(|| {
             WinedroidError::new(format!(
                 "runtime View root key could not be converted to a View object\nroot key: {}",
                 root.view_key
@@ -596,10 +620,106 @@ impl DexProgram {
 
         Ok((
             view,
-            root.view_key.clone(),
+            Some(root.view_key.clone()),
             x - origin_x as f32,
             y - origin_y as f32,
         ))
+    }
+
+    // cite: frameworks-base ViewRootImpl.java#setView, performTraversals
+    // cite: frameworks-base PhoneWindow.java#generateLayout
+    fn resolve_classic_touch_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Result<(DexValue, Option<String>, f32, f32)> {
+        let Some(root) = self.classic_touch_dispatch_root() else {
+            return Err(WinedroidError::new(
+                "runtime touch dispatch has no runtime View root\nnext missing primitive: runtime ViewRoot touch target",
+            ));
+        };
+        let left = self.read_view_bound(&root, "left");
+        let top = self.read_view_bound(&root, "top");
+
+        Ok((root, None, x - left as f32, y - top as f32))
+    }
+
+    // cite: frameworks-base ViewRootImpl.java#setView
+    // cite: frameworks-base PhoneWindow.java#generateLayout
+    fn classic_touch_dispatch_root(&self) -> Option<DexValue> {
+        let display_size = self.display_size();
+        let (width, height) = self
+            .runtime
+            .borrow()
+            .window_visible_frame
+            .map(|(width, height)| (width.max(0), height.max(0)))
+            .unwrap_or((
+                i32::try_from(display_size.width()).ok()?,
+                i32::try_from(display_size.height()).ok()?,
+            ));
+        let decor = decor_view_reference();
+        let content = view_reference(ANDROID_CONTENT_VIEW_ID);
+        let layout_roots = self.active_activity_layout_roots();
+        let mut chain = vec![decor.clone(), content.clone()];
+        chain.extend(layout_roots.iter().cloned());
+        for view in &chain {
+            self.write_view_bounds(view, 0, 0, width, height);
+        }
+
+        if !self.view_group_child_snapshot(&decor).is_empty() {
+            return Some(decor);
+        }
+        if !self.view_group_child_snapshot(&content).is_empty() {
+            return Some(content);
+        }
+
+        layout_roots
+            .into_iter()
+            .rev()
+            .find(|root| !self.view_group_child_snapshot(root).is_empty())
+    }
+
+    fn touch_target_attached(&self, root: &DexValue, root_view_key: Option<&str>) -> bool {
+        match root_view_key {
+            Some(root_view_key) => self.runtime_view_root_attached(root_view_key),
+            None => self.view_value_is_attached_to_window(root),
+        }
+    }
+
+    fn finish_touch_dispatch(
+        &self,
+        root: &DexValue,
+        root_view_key: Option<&str>,
+        handled: i32,
+    ) -> i32 {
+        if root_view_key.is_none() && handled == 0 && !self.classic_touch_children_laid_out(root) {
+            crate::missing::record(
+                CLASSIC_TOUCH_GEOMETRY_PRIMITIVE,
+                &format!(
+                    "classic View touch dispatch could not route the gesture to a laid out child\nroot: {root}\nnext missing primitive: {CLASSIC_TOUCH_GEOMETRY_PRIMITIVE}"
+                ),
+            );
+        }
+
+        handled
+    }
+
+    fn classic_touch_children_laid_out(&self, root: &DexValue) -> bool {
+        let mut pending = self.view_group_child_snapshot(root);
+        let mut visited = std::collections::HashSet::new();
+        while let Some(view) = pending.pop() {
+            if !visited.insert(map_identity_key(&view)) {
+                continue;
+            }
+            if self.read_view_bound(&view, "right") > self.read_view_bound(&view, "left")
+                && self.read_view_bound(&view, "bottom") > self.read_view_bound(&view, "top")
+            {
+                return true;
+            }
+            pending.extend(self.view_group_child_snapshot(&view));
+        }
+
+        false
     }
 
     fn runtime_view_root_attached(&self, root_view_key: &str) -> bool {
@@ -1555,5 +1675,224 @@ impl DexProgram {
         };
 
         self.resolve_exact_method_in_class_hierarchy(activity_descriptor, &on_click_method)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOUCH_ROOT_LAYOUT_ID: i32 = 0x7f0e0001;
+    const TOUCH_ROOT_DESCRIPTOR: &str = "Lcom/example/TouchRoot;";
+
+    fn write_test_u32(data: &mut [u8], offset: usize, value: u32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_test_u16(data: &mut [u8], offset: usize, value: u16) {
+        data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_test_uleb128(data: &mut Vec<u8>, value: u32) {
+        let mut remaining = value;
+        loop {
+            let byte = (remaining & 0x7f) as u8;
+            remaining >>= 7;
+            if remaining == 0 {
+                data.push(byte);
+                break;
+            }
+            data.push(byte | 0x80);
+        }
+    }
+
+    fn touch_root_dex() -> Vec<u8> {
+        const DEX_HEADER_SIZE: usize = 0x70;
+        const DEX_HEADER_SIZE_U32: u32 = 0x70;
+        const DEX_ENDIAN_CONSTANT: u32 = 0x1234_5678;
+        const STRING_ID_SIZE: usize = 4;
+        const TYPE_ID_SIZE: usize = 4;
+        const PROTO_ID_SIZE: usize = 12;
+        const METHOD_ID_SIZE: usize = 8;
+        const CLASS_DEF_SIZE: usize = 32;
+
+        let strings = [
+            TOUCH_ROOT_DESCRIPTOR,
+            "Landroid/view/ViewGroup;",
+            "Landroid/view/MotionEvent;",
+            "Z",
+            "dispatchTouchEvent",
+            "ZL",
+        ];
+        let string_ids_off = DEX_HEADER_SIZE;
+        let type_ids_off = string_ids_off + STRING_ID_SIZE * strings.len();
+        let proto_ids_off = type_ids_off + TYPE_ID_SIZE * 4;
+        let method_ids_off = proto_ids_off + PROTO_ID_SIZE;
+        let class_defs_off = method_ids_off + METHOD_ID_SIZE;
+        let data_off = class_defs_off + CLASS_DEF_SIZE;
+        let mut data = vec![0; data_off];
+
+        let parameters_off = data.len() as u32;
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+
+        let mut string_offsets = Vec::new();
+        for value in strings {
+            string_offsets.push(data.len() as u32);
+            write_test_uleb128(&mut data, value.len() as u32);
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        }
+
+        let class_data_off = data.len() as u32;
+        write_test_uleb128(&mut data, 0);
+        write_test_uleb128(&mut data, 0);
+        write_test_uleb128(&mut data, 0);
+        write_test_uleb128(&mut data, 1);
+        write_test_uleb128(&mut data, 0);
+        write_test_uleb128(&mut data, JAVA_ACC_PUBLIC);
+        let code_off_index = data.len();
+        data.extend_from_slice(&[0, 0]);
+
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let code_off = data.len() as u32;
+        assert!((0x80..0x4000).contains(&code_off));
+        data[code_off_index] = ((code_off & 0x7f) as u8) | 0x80;
+        data[code_off_index + 1] = (code_off >> 7) as u8;
+
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&0x1012u16.to_le_bytes());
+        data.extend_from_slice(&0x000fu16.to_le_bytes());
+
+        let file_size = data.len() as u32;
+        data[0..8].copy_from_slice(b"dex\n035\0");
+        write_test_u32(&mut data, 32, file_size);
+        write_test_u32(&mut data, 36, DEX_HEADER_SIZE_U32);
+        write_test_u32(&mut data, 40, DEX_ENDIAN_CONSTANT);
+        write_test_u32(&mut data, 56, strings.len() as u32);
+        write_test_u32(&mut data, 60, string_ids_off as u32);
+        write_test_u32(&mut data, 64, 4);
+        write_test_u32(&mut data, 68, type_ids_off as u32);
+        write_test_u32(&mut data, 72, 1);
+        write_test_u32(&mut data, 76, proto_ids_off as u32);
+        write_test_u32(&mut data, 88, 1);
+        write_test_u32(&mut data, 92, method_ids_off as u32);
+        write_test_u32(&mut data, 96, 1);
+        write_test_u32(&mut data, 100, class_defs_off as u32);
+        write_test_u32(&mut data, 104, file_size - data_off as u32);
+        write_test_u32(&mut data, 108, data_off as u32);
+
+        for (index, offset) in string_offsets.iter().enumerate() {
+            write_test_u32(&mut data, string_ids_off + index * STRING_ID_SIZE, *offset);
+        }
+        for index in 0..4 {
+            write_test_u32(&mut data, type_ids_off + index * TYPE_ID_SIZE, index as u32);
+        }
+
+        write_test_u32(&mut data, proto_ids_off, 5);
+        write_test_u32(&mut data, proto_ids_off + 4, 3);
+        write_test_u32(&mut data, proto_ids_off + 8, parameters_off);
+
+        write_test_u16(&mut data, method_ids_off, 0);
+        write_test_u16(&mut data, method_ids_off + 2, 0);
+        write_test_u32(&mut data, method_ids_off + 4, 4);
+
+        write_test_u32(&mut data, class_defs_off, 0);
+        write_test_u32(&mut data, class_defs_off + 4, JAVA_ACC_PUBLIC);
+        write_test_u32(&mut data, class_defs_off + 8, 1);
+        write_test_u32(&mut data, class_defs_off + 16, u32::MAX);
+        write_test_u32(&mut data, class_defs_off + 24, class_data_off);
+
+        data
+    }
+
+    fn classic_touch_program() -> (DexProgram, DexValue) {
+        let dex_file = crate::dex::parse_dex_file("classes.dex", touch_root_dex())
+            .expect("touch root DEX should parse");
+        let program = DexProgram::new(vec![dex_file]);
+        let decor = decor_view_reference();
+        let content = view_reference(ANDROID_CONTENT_VIEW_ID);
+        let root = DexValue::Reference(std::rc::Rc::from(format!(
+            "{TOUCH_ROOT_DESCRIPTOR}:layout/{TOUCH_ROOT_LAYOUT_ID}"
+        )));
+        {
+            let mut runtime = program.runtime.borrow_mut();
+            runtime.content_layouts.push(TOUCH_ROOT_LAYOUT_ID);
+            runtime
+                .layout_root_descriptors
+                .insert(TOUCH_ROOT_LAYOUT_ID, Some(TOUCH_ROOT_DESCRIPTOR.to_owned()));
+            runtime
+                .view_group_children
+                .insert(map_identity_key(&decor), vec![content.clone()]);
+            runtime
+                .view_group_children
+                .insert(map_identity_key(&content), vec![root.clone()]);
+            runtime
+                .view_parents
+                .insert(map_identity_key(&content), decor);
+            runtime
+                .view_parents
+                .insert(map_identity_key(&root), content);
+        }
+
+        (program, root)
+    }
+
+    // cite: frameworks-base ViewGroup.java#dispatchTouchEvent
+    // cite: frameworks-base ViewRootImpl.java#processPointerEvent
+    #[test]
+    fn classic_view_swipe_reaches_guest_dispatch_touch_event() {
+        let (program, root) = classic_touch_program();
+
+        let handled = program
+            .perform_runtime_view_swipe(210.0, 200.0, 210.0, 600.0, 300, Some(4), 0)
+            .expect("classic View swipe should dispatch");
+
+        assert_eq!(handled, 1);
+        assert_eq!(program.read_view_bound(&root, "right"), 420);
+        assert_eq!(program.read_view_bound(&root, "bottom"), 760);
+    }
+
+    // cite: frameworks-base ViewGroup.java#dispatchTouchEvent
+    #[test]
+    fn classic_view_touch_hold_reaches_guest_dispatch_touch_event() {
+        let (program, _root) = classic_touch_program();
+
+        let handled = program
+            .perform_runtime_view_touch_hold(210.0, 200.0, 32, 0)
+            .expect("classic View touch should dispatch");
+
+        assert_eq!(handled, 1);
+    }
+
+    // cite: frameworks-base ViewRootImpl.java#setView
+    #[test]
+    fn classic_view_touch_without_a_view_tree_records_the_missing_primitive() {
+        let program = DexProgram::new(Vec::new());
+        let before = recorded_classic_touch_geometry_hits();
+
+        let error = program
+            .perform_runtime_view_swipe(210.0, 200.0, 210.0, 600.0, 300, Some(4), 0)
+            .expect_err("a swipe without a View tree cannot dispatch");
+
+        assert!(error
+            .to_string()
+            .contains("runtime touch dispatch has no runtime View root"));
+        assert_eq!(recorded_classic_touch_geometry_hits(), before);
+    }
+
+    fn recorded_classic_touch_geometry_hits() -> u64 {
+        crate::missing::recorded_entries()
+            .into_iter()
+            .find(|entry| entry.primitive == CLASSIC_TOUCH_GEOMETRY_PRIMITIVE)
+            .map(|entry| entry.count)
+            .unwrap_or(0)
     }
 }

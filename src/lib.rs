@@ -12,6 +12,7 @@ mod activity_runtime;
 mod android_framework;
 mod android_framework_attrs;
 mod apk;
+mod arm64;
 mod art_probe;
 mod automation;
 mod binary_xml;
