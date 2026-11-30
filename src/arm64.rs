@@ -169,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_at_least_97_percent_of_the_libwmmt_text_section() {
+    fn decodes_at_least_98_percent_of_the_libwmmt_text_section() {
         let Some(data) = fixture() else {
             return;
         };
@@ -187,8 +187,8 @@ mod tests {
         }
         assert!(total > 1_000_000, "fixture text section is {total} words");
         assert!(
-            decoded * 100 >= total * 97,
-            "decoded {decoded} of {total} words, below the 97 percent floor"
+            decoded * 100 >= total * 98,
+            "decoded {decoded} of {total} words, below the 98 percent floor"
         );
     }
 

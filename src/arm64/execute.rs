@@ -1,6 +1,7 @@
 use crate::arm64::decode::{
-    decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, IndexMode, Instruction, LogicalOp,
-    MoveWideOp, OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp,
+    decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, FpOneSourceOp, FpPrecision,
+    FpThreeSourceOp, FpTwoSourceOp, IndexMode, Instruction, LogicalOp, MoveWideOp, OneSourceOp,
+    Shift, SystemOp, ThreeSourceOp, TwoSourceOp,
 };
 use crate::arm64::memory::{AddressSpace, Fault};
 use crate::arm64::regs::Registers;
@@ -118,6 +119,90 @@ impl<'a> Interpreter<'a> {
         } else {
             self.registers.condition_holds(bits)
         }
+    }
+
+    fn read_fp(&self, index: u8, precision: FpPrecision) -> f64 {
+        let bits = self.registers.read_vector(index);
+        match precision {
+            FpPrecision::Single => f64::from(f32::from_bits(bits as u32)),
+            FpPrecision::Double => f64::from_bits(bits as u64),
+        }
+    }
+
+    fn write_fp(&mut self, index: u8, precision: FpPrecision, value: f64) {
+        let bits = match precision {
+            FpPrecision::Single => u128::from((value as f32).to_bits()),
+            FpPrecision::Double => u128::from(value.to_bits()),
+        };
+        self.registers.write_vector(index, bits);
+    }
+
+    fn fp_two_source(&mut self, precision: FpPrecision, op: FpTwoSourceOp, rd: u8, rn: u8, rm: u8) {
+        let n = self.registers.read_vector(rn);
+        let m = self.registers.read_vector(rm);
+        let result = match precision {
+            FpPrecision::Single => u128::from(
+                fp_two_source_f32(op, f32::from_bits(n as u32), f32::from_bits(m as u32)).to_bits(),
+            ),
+            FpPrecision::Double => u128::from(
+                fp_two_source_f64(op, f64::from_bits(n as u64), f64::from_bits(m as u64)).to_bits(),
+            ),
+        };
+        self.registers.write_vector(rd, result);
+    }
+
+    fn fp_one_source(&mut self, precision: FpPrecision, op: FpOneSourceOp, rd: u8, rn: u8) {
+        let bits = self.registers.read_vector(rn);
+        let result = match (precision, op) {
+            (FpPrecision::Single, FpOneSourceOp::FcvtToDouble) => {
+                u128::from(f64::from(f32::from_bits(bits as u32)).to_bits())
+            }
+            (FpPrecision::Double, FpOneSourceOp::FcvtToSingle) => {
+                u128::from((f64::from_bits(bits as u64) as f32).to_bits())
+            }
+            (FpPrecision::Single, op) => {
+                u128::from(fp_one_source_f32(op, f32::from_bits(bits as u32)).to_bits())
+            }
+            (FpPrecision::Double, op) => {
+                u128::from(fp_one_source_f64(op, f64::from_bits(bits as u64)).to_bits())
+            }
+        };
+        self.registers.write_vector(rd, result);
+    }
+
+    fn fp_three_source(
+        &mut self,
+        precision: FpPrecision,
+        op: FpThreeSourceOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        ra: u8,
+    ) {
+        let n = self.registers.read_vector(rn);
+        let m = self.registers.read_vector(rm);
+        let a = self.registers.read_vector(ra);
+        let result = match precision {
+            FpPrecision::Single => u128::from(
+                fp_three_source_f32(
+                    op,
+                    f32::from_bits(n as u32),
+                    f32::from_bits(m as u32),
+                    f32::from_bits(a as u32),
+                )
+                .to_bits(),
+            ),
+            FpPrecision::Double => u128::from(
+                fp_three_source_f64(
+                    op,
+                    f64::from_bits(n as u64),
+                    f64::from_bits(m as u64),
+                    f64::from_bits(a as u64),
+                )
+                .to_bits(),
+            ),
+        };
+        self.registers.write_vector(rd, result);
     }
 
     fn branch_to(&mut self, target: u64) -> Result<(), StopReason> {
@@ -440,6 +525,71 @@ impl<'a> Interpreter<'a> {
                 let result = three_source(op, sf, n, m, a);
                 self.registers.write(rd, result);
             }
+            Instruction::FloatingPointTwoSource {
+                precision,
+                op,
+                rd,
+                rn,
+                rm,
+            } => self.fp_two_source(precision, op, rd, rn, rm),
+            Instruction::FloatingPointOneSource {
+                precision,
+                op,
+                rd,
+                rn,
+            } => self.fp_one_source(precision, op, rd, rn),
+            Instruction::FloatingPointCompare {
+                precision,
+                signal: _,
+                zero,
+                rn,
+                rm,
+            } => {
+                let left = self.read_fp(rn, precision);
+                let right = if zero {
+                    0.0
+                } else {
+                    self.read_fp(rm, precision)
+                };
+                let (n, z, c, v) = fp_compare(left, right);
+                self.registers.set_nzcv(n, z, c, v);
+            }
+            Instruction::FloatingPointConditionalCompare {
+                precision,
+                signal: _,
+                rn,
+                rm,
+                condition,
+                nzcv,
+            } => {
+                if self.holds(condition) {
+                    let left = self.read_fp(rn, precision);
+                    let right = self.read_fp(rm, precision);
+                    let (n, z, c, v) = fp_compare(left, right);
+                    self.registers.set_nzcv(n, z, c, v);
+                } else {
+                    self.registers.set_nzcv_bits(u32::from(nzcv) << 28);
+                }
+            }
+            Instruction::FloatingPointConditionalSelect {
+                precision,
+                rd,
+                rn,
+                rm,
+                condition,
+            } => {
+                let source = if self.holds(condition) { rn } else { rm };
+                let value = self.read_fp(source, precision);
+                self.write_fp(rd, precision, value);
+            }
+            Instruction::FloatingPointThreeSource {
+                precision,
+                op,
+                rd,
+                rn,
+                rm,
+                ra,
+            } => self.fp_three_source(precision, op, rd, rn, rm, ra),
             Instruction::LoadStoreUnsignedOffset {
                 size,
                 vector,
@@ -831,6 +981,98 @@ fn three_source(op: ThreeSourceOp, sf: bool, n: u64, m: u64, a: u64) -> u64 {
 
 pub fn syscall_outcome_continues(outcome: SyscallOutcome) -> bool {
     matches!(outcome, SyscallOutcome::Continue)
+}
+
+fn fp_two_source_f32(op: FpTwoSourceOp, n: f32, m: f32) -> f32 {
+    match op {
+        FpTwoSourceOp::Fmul => n * m,
+        FpTwoSourceOp::Fdiv => n / m,
+        FpTwoSourceOp::Fadd => n + m,
+        FpTwoSourceOp::Fsub => n - m,
+        FpTwoSourceOp::Fmax => n.max(m),
+        FpTwoSourceOp::Fmin => n.min(m),
+        FpTwoSourceOp::Fmaxnm => n.max(m),
+        FpTwoSourceOp::Fminnm => n.min(m),
+        FpTwoSourceOp::Fnmul => -(n * m),
+    }
+}
+
+fn fp_two_source_f64(op: FpTwoSourceOp, n: f64, m: f64) -> f64 {
+    match op {
+        FpTwoSourceOp::Fmul => n * m,
+        FpTwoSourceOp::Fdiv => n / m,
+        FpTwoSourceOp::Fadd => n + m,
+        FpTwoSourceOp::Fsub => n - m,
+        FpTwoSourceOp::Fmax => n.max(m),
+        FpTwoSourceOp::Fmin => n.min(m),
+        FpTwoSourceOp::Fmaxnm => n.max(m),
+        FpTwoSourceOp::Fminnm => n.min(m),
+        FpTwoSourceOp::Fnmul => -(n * m),
+    }
+}
+
+fn fp_one_source_f32(op: FpOneSourceOp, n: f32) -> f32 {
+    match op {
+        FpOneSourceOp::Fmov => n,
+        FpOneSourceOp::Fabs => n.abs(),
+        FpOneSourceOp::Fneg => -n,
+        FpOneSourceOp::Fsqrt => n.sqrt(),
+        FpOneSourceOp::Frintn => n.round_ties_even(),
+        FpOneSourceOp::Frintp => n.ceil(),
+        FpOneSourceOp::Frintm => n.floor(),
+        FpOneSourceOp::Frintz => n.trunc(),
+        FpOneSourceOp::Frinta => n.round(),
+        FpOneSourceOp::Frintx => n.round_ties_even(),
+        FpOneSourceOp::Frinti => n.round_ties_even(),
+        FpOneSourceOp::FcvtToDouble | FpOneSourceOp::FcvtToSingle => n,
+    }
+}
+
+fn fp_one_source_f64(op: FpOneSourceOp, n: f64) -> f64 {
+    match op {
+        FpOneSourceOp::Fmov => n,
+        FpOneSourceOp::Fabs => n.abs(),
+        FpOneSourceOp::Fneg => -n,
+        FpOneSourceOp::Fsqrt => n.sqrt(),
+        FpOneSourceOp::Frintn => n.round_ties_even(),
+        FpOneSourceOp::Frintp => n.ceil(),
+        FpOneSourceOp::Frintm => n.floor(),
+        FpOneSourceOp::Frintz => n.trunc(),
+        FpOneSourceOp::Frinta => n.round(),
+        FpOneSourceOp::Frintx => n.round_ties_even(),
+        FpOneSourceOp::Frinti => n.round_ties_even(),
+        FpOneSourceOp::FcvtToDouble | FpOneSourceOp::FcvtToSingle => n,
+    }
+}
+
+fn fp_three_source_f32(op: FpThreeSourceOp, n: f32, m: f32, a: f32) -> f32 {
+    match op {
+        FpThreeSourceOp::Fmadd => n.mul_add(m, a),
+        FpThreeSourceOp::Fmsub => (-n).mul_add(m, a),
+        FpThreeSourceOp::Fnmadd => (-n).mul_add(m, -a),
+        FpThreeSourceOp::Fnmsub => n.mul_add(m, -a),
+    }
+}
+
+fn fp_three_source_f64(op: FpThreeSourceOp, n: f64, m: f64, a: f64) -> f64 {
+    match op {
+        FpThreeSourceOp::Fmadd => n.mul_add(m, a),
+        FpThreeSourceOp::Fmsub => (-n).mul_add(m, a),
+        FpThreeSourceOp::Fnmadd => (-n).mul_add(m, -a),
+        FpThreeSourceOp::Fnmsub => n.mul_add(m, -a),
+    }
+}
+
+fn fp_compare(left: f64, right: f64) -> (bool, bool, bool, bool) {
+    if left.is_nan() || right.is_nan() {
+        (false, false, true, true)
+    } else if left == right {
+        (false, true, true, false)
+    } else if left < right {
+        (true, false, false, false)
+    } else {
+        (false, false, true, false)
+    }
 }
 
 #[cfg(test)]
@@ -1879,6 +2121,263 @@ mod tests {
             );
             assert_eq!(&it.registers.x[0..3], &[1, 2, 3]);
             assert_eq!(it.registers.x[30], 0);
+        });
+    }
+
+    #[test]
+    fn fadd_single_adds_the_low_word_of_each_vector_register() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(1.5f32.to_bits()));
+            it.registers.write_vector(2, u128::from(2.25f32.to_bits()));
+            let add = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fadd,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e222820, add).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 3.75);
+        });
+    }
+
+    #[test]
+    fn fadd_single_zeroes_the_upper_bits_of_the_destination() {
+        with(|it| {
+            it.registers.write_vector(0, u128::MAX);
+            it.registers.write_vector(1, u128::from(1.0f32.to_bits()));
+            it.registers.write_vector(2, u128::from(2.0f32.to_bits()));
+            let add = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fadd,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e222820, add).unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::from(3.0f32.to_bits()));
+        });
+    }
+
+    #[test]
+    fn fdiv_single_divides_the_operands() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(7.0f32.to_bits()));
+            it.registers.write_vector(2, u128::from(2.0f32.to_bits()));
+            let div = Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fdiv,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0x1e221820, div).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 3.5);
+        });
+    }
+
+    #[test]
+    fn fneg_single_flips_the_sign_bit() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(2.5f32.to_bits()));
+            let neg = Instruction::FloatingPointOneSource {
+                precision: FpPrecision::Single,
+                op: FpOneSourceOp::Fneg,
+                rd: 0,
+                rn: 1,
+            };
+            run(it, 0x1e214020, neg).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), -2.5);
+        });
+    }
+
+    #[test]
+    fn fsqrt_single_takes_the_square_root() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(9.0f32.to_bits()));
+            let sqrt = Instruction::FloatingPointOneSource {
+                precision: FpPrecision::Single,
+                op: FpOneSourceOp::Fsqrt,
+                rd: 0,
+                rn: 1,
+            };
+            run(it, 0x1e21c020, sqrt).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 3.0);
+        });
+    }
+
+    #[test]
+    fn fcvt_widens_a_single_to_a_double_in_the_low_doubleword() {
+        with(|it| {
+            it.registers.write_vector(0, u128::from(1.5f32.to_bits()));
+            let convert = Instruction::FloatingPointOneSource {
+                precision: FpPrecision::Single,
+                op: FpOneSourceOp::FcvtToDouble,
+                rd: 0,
+                rn: 0,
+            };
+            run(it, 0x1e22c000, convert).unwrap();
+            assert_eq!(f64::from_bits(it.registers.read_vector(0) as u64), 1.5);
+        });
+    }
+
+    #[test]
+    fn fcmp_sets_zero_and_carry_when_the_operands_are_equal() {
+        with(|it| {
+            it.registers.write_vector(0, u128::from(1.0f32.to_bits()));
+            it.registers.write_vector(1, u128::from(1.0f32.to_bits()));
+            let compare = Instruction::FloatingPointCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                zero: false,
+                rn: 0,
+                rm: 1,
+            };
+            run(it, 0x1e212000, compare).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_Z | NZCV_C);
+        });
+    }
+
+    #[test]
+    fn fcmp_sets_negative_when_the_left_operand_is_smaller() {
+        with(|it| {
+            it.registers.write_vector(0, u128::from(1.0f32.to_bits()));
+            it.registers.write_vector(1, u128::from(2.0f32.to_bits()));
+            let compare = Instruction::FloatingPointCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                zero: false,
+                rn: 0,
+                rm: 1,
+            };
+            run(it, 0x1e212000, compare).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_N);
+        });
+    }
+
+    #[test]
+    fn fcmp_sets_carry_and_overflow_when_an_operand_is_nan() {
+        with(|it| {
+            it.registers.write_vector(0, u128::from(f32::NAN.to_bits()));
+            it.registers.write_vector(1, u128::from(1.0f32.to_bits()));
+            let compare = Instruction::FloatingPointCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                zero: false,
+                rn: 0,
+                rm: 1,
+            };
+            run(it, 0x1e212000, compare).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_C | NZCV_V);
+        });
+    }
+
+    #[test]
+    fn fcmp_against_zero_ignores_the_second_register() {
+        with(|it| {
+            it.registers.write_vector(0, u128::from(0.0f32.to_bits()));
+            it.registers.write_vector(1, u128::from(5.0f32.to_bits()));
+            let compare = Instruction::FloatingPointCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                zero: true,
+                rn: 0,
+                rm: 1,
+            };
+            run(it, 0x1e202008, compare).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_Z | NZCV_C);
+        });
+    }
+
+    #[test]
+    fn fcsel_takes_the_first_source_when_the_condition_holds() {
+        with(|it| {
+            it.registers.set_nzcv(false, true, false, false);
+            it.registers.write_vector(1, u128::from(1.0f32.to_bits()));
+            it.registers.write_vector(2, u128::from(2.0f32.to_bits()));
+            let select = Instruction::FloatingPointConditionalSelect {
+                precision: FpPrecision::Single,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                condition: Condition::Eq,
+            };
+            run(it, 0x1e220c20, select).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 1.0);
+        });
+    }
+
+    #[test]
+    fn fccmp_compares_when_the_condition_holds() {
+        with(|it| {
+            it.registers.set_nzcv(false, true, false, false);
+            it.registers.write_vector(0, u128::from(1.0f32.to_bits()));
+            it.registers.write_vector(1, u128::from(2.0f32.to_bits()));
+            let compare = Instruction::FloatingPointConditionalCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                rn: 0,
+                rm: 1,
+                condition: Condition::Eq,
+                nzcv: 0,
+            };
+            run(it, 0x1e210400, compare).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_N);
+        });
+    }
+
+    #[test]
+    fn fccmp_takes_the_immediate_flags_when_the_condition_fails() {
+        with(|it| {
+            it.registers.set_nzcv(false, false, false, false);
+            let compare = Instruction::FloatingPointConditionalCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                rn: 0,
+                rm: 1,
+                condition: Condition::Eq,
+                nzcv: 0b1000,
+            };
+            run(it, 0x1e210400, compare).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_N);
+        });
+    }
+
+    #[test]
+    fn fmadd_fuses_the_multiply_and_add() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(2.0f32.to_bits()));
+            it.registers.write_vector(2, u128::from(3.0f32.to_bits()));
+            it.registers.write_vector(3, u128::from(4.0f32.to_bits()));
+            let madd = Instruction::FloatingPointThreeSource {
+                precision: FpPrecision::Single,
+                op: FpThreeSourceOp::Fmadd,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                ra: 3,
+            };
+            run(it, 0x1f020c20, madd).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 10.0);
+        });
+    }
+
+    #[test]
+    fn fmsub_subtracts_the_product_from_the_addend() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(2.0f32.to_bits()));
+            it.registers.write_vector(2, u128::from(3.0f32.to_bits()));
+            it.registers.write_vector(3, u128::from(10.0f32.to_bits()));
+            let msub = Instruction::FloatingPointThreeSource {
+                precision: FpPrecision::Single,
+                op: FpThreeSourceOp::Fmsub,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                ra: 3,
+            };
+            run(it, 0x1f028c20, msub).unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), 4.0);
         });
     }
 }

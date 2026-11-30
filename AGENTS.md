@@ -61,10 +61,15 @@ The only permitted comment form:
     // cite: <repo> <FileName>#<anchor>[, <anchor>...]
 
 - <repo> is a directory under ~/Dev/android-ref (androidx, frameworks-base,
-  libcore, art, dalvik, bionic, logging, frameworks-native, cts).
+  libcore, art, dalvik, bionic, logging, frameworks-native, cts), or armarm
+  for the ARM Architecture Reference Manual.
 - <FileName> is the bare file name; <anchor> is a method, field, constant,
   or attribute name inside it. Every part must be findable with rg inside
   the reference checkout. No line numbers — they rot when the pin moves.
+  For armarm, <FileName> is the instruction page (for example FADD_scalar)
+  and <anchor> is the pseudocode label inside it (for example FPAdd). The
+  manual is not in the checkout, so check those anchors against the
+  published manual instead.
 - One line per cited file; multiple anchors comma-separated; multiple files
   as consecutive cite lines. Examples:
       // cite: androidx AppCompatDelegateImpl.java#createSubDecor

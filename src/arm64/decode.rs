@@ -199,6 +199,50 @@ pub enum SystemOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpPrecision {
+    Single,
+    Double,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpTwoSourceOp {
+    Fmul,
+    Fdiv,
+    Fadd,
+    Fsub,
+    Fmax,
+    Fmin,
+    Fmaxnm,
+    Fminnm,
+    Fnmul,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpOneSourceOp {
+    Fmov,
+    Fabs,
+    Fneg,
+    Fsqrt,
+    FcvtToDouble,
+    FcvtToSingle,
+    Frintn,
+    Frintp,
+    Frintm,
+    Frintz,
+    Frinta,
+    Frintx,
+    Frinti,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpThreeSourceOp {
+    Fmadd,
+    Fmsub,
+    Fnmadd,
+    Fnmsub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
     AddSubImmediate {
         sf: bool,
@@ -396,6 +440,49 @@ pub enum Instruction {
     System {
         op: SystemOp,
     },
+    FloatingPointTwoSource {
+        precision: FpPrecision,
+        op: FpTwoSourceOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    FloatingPointOneSource {
+        precision: FpPrecision,
+        op: FpOneSourceOp,
+        rd: u8,
+        rn: u8,
+    },
+    FloatingPointCompare {
+        precision: FpPrecision,
+        signal: bool,
+        zero: bool,
+        rn: u8,
+        rm: u8,
+    },
+    FloatingPointConditionalCompare {
+        precision: FpPrecision,
+        signal: bool,
+        rn: u8,
+        rm: u8,
+        condition: Condition,
+        nzcv: u8,
+    },
+    FloatingPointConditionalSelect {
+        precision: FpPrecision,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        condition: Condition,
+    },
+    FloatingPointThreeSource {
+        precision: FpPrecision,
+        op: FpThreeSourceOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        ra: u8,
+    },
 }
 
 impl Instruction {
@@ -496,6 +583,7 @@ pub fn decode(word: u32) -> Option<Instruction> {
         0b1010 | 0b1011 => decode_branch_system(word),
         0b0100 | 0b0110 | 0b1100 | 0b1110 => decode_load_store(word),
         0b0101 | 0b1101 => decode_data_processing_register(word),
+        0b0111 | 0b1111 => decode_simd_fp(word),
         _ => None,
     }
 }
@@ -986,6 +1074,148 @@ fn decode_data_processing_register_misc(word: u32) -> Option<Instruction> {
         }
         _ => None,
     }
+}
+
+fn fp_precision(bits: u32) -> Option<FpPrecision> {
+    match bits {
+        0b00 => Some(FpPrecision::Single),
+        0b01 => Some(FpPrecision::Double),
+        _ => None,
+    }
+}
+
+fn decode_simd_fp(word: u32) -> Option<Instruction> {
+    match field(word, 31, 24) {
+        0x1e => decode_fp_data_processing(word),
+        0x1f => decode_fp_three_source(word),
+        _ => None,
+    }
+}
+
+fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
+    let precision = fp_precision(field(word, 23, 22))?;
+    if !bit(word, 21) {
+        return None;
+    }
+    let rd = reg(word, 0);
+    let rn = reg(word, 5);
+    let rm = reg(word, 16);
+    if field(word, 14, 10) == 0b10000 {
+        // cite: armarm FMOV_scalar#FPMove, FABS_scalar#FPAbs, FNEG_scalar#FPNeg, FSQRT_scalar#FPSqrt
+        // cite: armarm FCVT_scalar#FPConvert, FRINTN_scalar#FPRoundInt, FRINTP_scalar#FPRoundInt
+        // cite: armarm FRINTM_scalar#FPRoundInt, FRINTZ_scalar#FPRoundInt, FRINTA_scalar#FPRoundInt
+        // cite: armarm FRINTX_scalar#FPRoundInt, FRINTI_scalar#FPRoundInt
+        let op = match field(word, 20, 15) {
+            0b000000 => FpOneSourceOp::Fmov,
+            0b000001 => FpOneSourceOp::Fabs,
+            0b000010 => FpOneSourceOp::Fneg,
+            0b000011 => FpOneSourceOp::Fsqrt,
+            0b000100 => FpOneSourceOp::FcvtToSingle,
+            0b000101 => FpOneSourceOp::FcvtToDouble,
+            0b001000 => FpOneSourceOp::Frintn,
+            0b001001 => FpOneSourceOp::Frintp,
+            0b001010 => FpOneSourceOp::Frintm,
+            0b001011 => FpOneSourceOp::Frintz,
+            0b001100 => FpOneSourceOp::Frinta,
+            0b001110 => FpOneSourceOp::Frintx,
+            0b001111 => FpOneSourceOp::Frinti,
+            _ => return None,
+        };
+        if matches!(
+            (precision, op),
+            (FpPrecision::Single, FpOneSourceOp::FcvtToSingle)
+                | (FpPrecision::Double, FpOneSourceOp::FcvtToDouble)
+        ) {
+            return None;
+        }
+        return Some(Instruction::FloatingPointOneSource {
+            precision,
+            op,
+            rd,
+            rn,
+        });
+    }
+    match field(word, 11, 10) {
+        0b10 => {
+            // cite: armarm FMUL_scalar#FPMul, FDIV_scalar#FPDiv, FADD_scalar#FPAdd, FSUB_scalar#FPSub
+            // cite: armarm FMAX_scalar#FPMax, FMIN_scalar#FPMin, FMAXNM_scalar#FPMaxNum
+            // cite: armarm FMINNM_scalar#FPMinNum, FNMUL_scalar#FPMul
+            let op = match field(word, 15, 12) {
+                0b0000 => FpTwoSourceOp::Fmul,
+                0b0001 => FpTwoSourceOp::Fdiv,
+                0b0010 => FpTwoSourceOp::Fadd,
+                0b0011 => FpTwoSourceOp::Fsub,
+                0b0100 => FpTwoSourceOp::Fmax,
+                0b0101 => FpTwoSourceOp::Fmin,
+                0b0110 => FpTwoSourceOp::Fmaxnm,
+                0b0111 => FpTwoSourceOp::Fminnm,
+                0b1000 => FpTwoSourceOp::Fnmul,
+                _ => return None,
+            };
+            Some(Instruction::FloatingPointTwoSource {
+                precision,
+                op,
+                rd,
+                rn,
+                rm,
+            })
+        }
+        0b00 => {
+            // cite: armarm FCMP_scalar#FPCompare, FCMPE_scalar#FPCompare
+            if field(word, 15, 12) != 0b0010 || field(word, 2, 0) != 0 {
+                return None;
+            }
+            Some(Instruction::FloatingPointCompare {
+                precision,
+                signal: bit(word, 4),
+                zero: bit(word, 3),
+                rn,
+                rm,
+            })
+        }
+        0b01 => {
+            // cite: armarm FCCMP_scalar#FPConditionalCompare, FCCMPE_scalar#FPConditionalCompare
+            Some(Instruction::FloatingPointConditionalCompare {
+                precision,
+                signal: bit(word, 4),
+                rn,
+                rm,
+                condition: Condition::from_bits(field(word, 15, 12) as u8),
+                nzcv: field(word, 3, 0) as u8,
+            })
+        }
+        0b11 => {
+            // cite: armarm FCSEL_scalar#FPConditionalSelect
+            Some(Instruction::FloatingPointConditionalSelect {
+                precision,
+                rd,
+                rn,
+                rm,
+                condition: Condition::from_bits(field(word, 15, 12) as u8),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_fp_three_source(word: u32) -> Option<Instruction> {
+    // cite: armarm FMADD_scalar#FPFusedMultiplyAdd, FMSUB_scalar#FPFusedMultiplyAdd
+    // cite: armarm FNMADD_scalar#FPFusedMultiplyAdd, FNMSUB_scalar#FPFusedMultiplyAdd
+    let precision = fp_precision(field(word, 23, 22))?;
+    let op = match (bit(word, 21), bit(word, 15)) {
+        (false, false) => FpThreeSourceOp::Fmadd,
+        (false, true) => FpThreeSourceOp::Fmsub,
+        (true, false) => FpThreeSourceOp::Fnmadd,
+        (true, true) => FpThreeSourceOp::Fnmsub,
+    };
+    Some(Instruction::FloatingPointThreeSource {
+        precision,
+        op,
+        rd: reg(word, 0),
+        rn: reg(word, 5),
+        rm: reg(word, 16),
+        ra: reg(word, 10),
+    })
 }
 
 fn decode_three_source(word: u32) -> Option<Instruction> {
@@ -1512,6 +1742,206 @@ mod tests {
     }
 
     #[test]
+    fn decodes_fadd_s0_s1_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e202820),
+            Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fadd,
+                rd: 0,
+                rn: 1,
+                rm: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmul_s0_s1_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e200820),
+            Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fmul,
+                rd: 0,
+                rn: 1,
+                rm: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fdiv_s0_s1_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e201820),
+            Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fdiv,
+                rd: 0,
+                rn: 1,
+                rm: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmaxnm_s0_s1_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e206820),
+            Instruction::FloatingPointTwoSource {
+                precision: FpPrecision::Single,
+                op: FpTwoSourceOp::Fmaxnm,
+                rd: 0,
+                rn: 1,
+                rm: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fabs_s0_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e20c000),
+            Instruction::FloatingPointOneSource {
+                precision: FpPrecision::Single,
+                op: FpOneSourceOp::Fabs,
+                rd: 0,
+                rn: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fneg_s0_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e214000),
+            Instruction::FloatingPointOneSource {
+                precision: FpPrecision::Single,
+                op: FpOneSourceOp::Fneg,
+                rd: 0,
+                rn: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fsqrt_s0_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e21c000),
+            Instruction::FloatingPointOneSource {
+                precision: FpPrecision::Single,
+                op: FpOneSourceOp::Fsqrt,
+                rd: 0,
+                rn: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fcvt_d0_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e22c000),
+            Instruction::FloatingPointOneSource {
+                precision: FpPrecision::Single,
+                op: FpOneSourceOp::FcvtToDouble,
+                rd: 0,
+                rn: 0
+            }
+        );
+    }
+
+    #[test]
+    fn fcvt_to_double_from_a_double_source_is_not_representable() {
+        assert_eq!(decode(0x1e62c000), None);
+    }
+
+    #[test]
+    fn decodes_fcmp_s0_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e202000),
+            Instruction::FloatingPointCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                zero: false,
+                rn: 0,
+                rm: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fcmp_s0_zero_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e202008),
+            Instruction::FloatingPointCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                zero: true,
+                rn: 0,
+                rm: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fcsel_s0_s1_s0_eq_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e200c20),
+            Instruction::FloatingPointConditionalSelect {
+                precision: FpPrecision::Single,
+                rd: 0,
+                rn: 1,
+                rm: 0,
+                condition: Condition::Eq
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fccmp_s8_s0_8_eq_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e200508),
+            Instruction::FloatingPointConditionalCompare {
+                precision: FpPrecision::Single,
+                signal: false,
+                rn: 8,
+                rm: 0,
+                condition: Condition::Eq,
+                nzcv: 8
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmadd_s4_s2_s0_s0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1f000044),
+            Instruction::FloatingPointThreeSource {
+                precision: FpPrecision::Single,
+                op: FpThreeSourceOp::Fmadd,
+                rd: 4,
+                rn: 2,
+                rm: 0,
+                ra: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmsub_s25_s14_s0_s5_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1f0095d9),
+            Instruction::FloatingPointThreeSource {
+                precision: FpPrecision::Single,
+                op: FpThreeSourceOp::Fmsub,
+                rd: 25,
+                rn: 14,
+                rm: 0,
+                ra: 5
+            }
+        );
+    }
+
+    #[test]
     fn decodes_extr_x8_x8_x8_33_from_libwmmt_text() {
         assert_eq!(
             libwmmt(0x93c88508),
@@ -1695,7 +2125,6 @@ mod tests {
             libwmmt(0xd63f0100),
             Instruction::BranchRegister { link: true, rn: 8 }
         );
-        assert_eq!(decode(0x1e202000), None);
         assert_eq!(decode(0x4ea01c00), None);
     }
 
