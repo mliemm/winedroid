@@ -232,6 +232,16 @@ pub enum VectorImmediateOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorCopyOp {
+    DupGeneral,
+    DupElement,
+    InsGeneral,
+    InsElement,
+    Umov,
+    Smov,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpTwoSourceOp {
     Fmul,
     Fdiv,
@@ -529,6 +539,15 @@ pub enum Instruction {
         shift: u8,
         rd: u8,
         imm8: u8,
+    },
+    VectorCopy {
+        q: bool,
+        op: VectorCopyOp,
+        element_bits: u8,
+        index: u8,
+        source_index: u8,
+        rd: u8,
+        rn: u8,
     },
 }
 
@@ -1149,8 +1168,68 @@ fn decode_simd_fp(word: u32) -> Option<Instruction> {
         0x1e | 0x9e => decode_fp_data_processing(word),
         0x1f => decode_fp_three_source(word),
         0x0f | 0x2f | 0x4f | 0x6f => decode_vector_immediate(word),
+        0x0e | 0x2e | 0x4e | 0x5e | 0x6e | 0x7e => decode_vector_copy(word),
         _ => None,
     }
+}
+
+fn decode_vector_copy(word: u32) -> Option<Instruction> {
+    // cite: armarm DUP_advsimd_gen#Decode
+    // cite: armarm DUP_advsimd_elt#Decode
+    // cite: armarm INS_advsimd_gen#Decode
+    // cite: armarm INS_advsimd_elt#Decode
+    // cite: armarm UMOV_advsimd#Decode
+    // cite: armarm SMOV_advsimd#Decode
+    if field(word, 23, 21) != 0 {
+        return None;
+    }
+    let q = bit(word, 30);
+    let imm5 = field(word, 20, 16) as u8;
+    let imm4 = field(word, 14, 11) as u8;
+    let op = match (bit(word, 29), field(word, 15, 10)) {
+        (false, 0b000011) => VectorCopyOp::DupGeneral,
+        (false, 0b000111) => VectorCopyOp::InsGeneral,
+        (false, 0b001011) => VectorCopyOp::Smov,
+        (false, 0b001111) => VectorCopyOp::Umov,
+        (false, 0b000001) if bit(word, 28) => VectorCopyOp::DupElement,
+        (true, _) if !bit(word, 15) && bit(word, 10) => VectorCopyOp::InsElement,
+        _ => return None,
+    };
+    if imm5 & 0x0f == 0 {
+        return None;
+    }
+    let size = (imm5 & 0x0f).trailing_zeros() as u8;
+    let element_bits = 8u8 << size;
+    let index = imm5 >> (size + 1);
+    let source_index = imm4 >> size;
+    match op {
+        VectorCopyOp::DupGeneral | VectorCopyOp::DupElement => {
+            if imm5 == 0b01000 && !q {
+                return None;
+            }
+        }
+        VectorCopyOp::Umov => {
+            let datasize = 32u32 << u32::from(q);
+            if (datasize == 64) != (element_bits == 64) {
+                return None;
+            }
+        }
+        VectorCopyOp::Smov => {
+            if (32u32 << u32::from(q)) <= u32::from(element_bits) {
+                return None;
+            }
+        }
+        VectorCopyOp::InsGeneral | VectorCopyOp::InsElement => {}
+    }
+    Some(Instruction::VectorCopy {
+        q,
+        op,
+        element_bits,
+        index,
+        source_index,
+        rd: reg(word, 0),
+        rn: reg(word, 5),
+    })
 }
 
 fn decode_vector_immediate(word: u32) -> Option<Instruction> {

@@ -1,7 +1,7 @@
 use crate::arm64::decode::{
     decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, FpConvertOp, FpOneSourceOp,
     FpPrecision, FpThreeSourceOp, FpTwoSourceOp, IndexMode, Instruction, LogicalOp, MoveWideOp,
-    OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp, VectorImmediateOp,
+    OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp, VectorCopyOp, VectorImmediateOp,
 };
 use crate::arm64::memory::{AddressSpace, Fault};
 use crate::arm64::regs::Registers;
@@ -736,6 +736,68 @@ impl<'a> Interpreter<'a> {
                 };
                 self.registers.write_vector(rd, result);
             }
+            Instruction::VectorCopy {
+                q,
+                op,
+                element_bits,
+                index,
+                source_index,
+                rd,
+                rn,
+            } => {
+                let lanes = if q {
+                    128 / u32::from(element_bits)
+                } else {
+                    64 / u32::from(element_bits)
+                };
+                match op {
+                    VectorCopyOp::DupGeneral => {
+                        let element = if element_bits == 64 {
+                            self.registers.read(rn)
+                        } else {
+                            self.registers.read(rn) & ((1u64 << element_bits) - 1)
+                        };
+                        let mut value = 0u128;
+                        for lane in 0..lanes {
+                            value |= u128::from(element) << (lane * u32::from(element_bits));
+                        }
+                        self.registers.write_vector(rd, value);
+                    }
+                    VectorCopyOp::DupElement => {
+                        let element =
+                            read_lane(self.registers.read_vector(rn), element_bits, index);
+                        self.registers.write_vector(rd, u128::from(element));
+                    }
+                    VectorCopyOp::InsGeneral => {
+                        let element = if element_bits == 64 {
+                            self.registers.read(rn)
+                        } else {
+                            self.registers.read(rn) & ((1u64 << element_bits) - 1)
+                        };
+                        let mut value = self.registers.read_vector(rd);
+                        write_lane(&mut value, element_bits, index, element);
+                        self.registers.write_vector(rd, value);
+                    }
+                    VectorCopyOp::InsElement => {
+                        let element =
+                            read_lane(self.registers.read_vector(rn), element_bits, source_index);
+                        let mut value = self.registers.read_vector(rd);
+                        write_lane(&mut value, element_bits, index, element);
+                        self.registers.write_vector(rd, value);
+                    }
+                    VectorCopyOp::Umov => {
+                        let element =
+                            read_lane(self.registers.read_vector(rn), element_bits, index);
+                        self.registers.write(rd, element);
+                    }
+                    VectorCopyOp::Smov => {
+                        let element =
+                            read_lane(self.registers.read_vector(rn), element_bits, index);
+                        let widened = sign_extend(element, u32::from(element_bits)) as u64;
+                        self.registers.write(rd, widened);
+                    }
+                }
+            }
             Instruction::LoadStoreUnsignedOffset {
                 size,
                 vector,
@@ -1257,6 +1319,27 @@ fn fp_one_source_f64(op: FpOneSourceOp, n: f64) -> f64 {
         FpOneSourceOp::Frinti => n.round_ties_even(),
         FpOneSourceOp::FcvtToDouble | FpOneSourceOp::FcvtToSingle => n,
     }
+}
+
+fn read_lane(register: u128, element_bits: u8, index: u8) -> u64 {
+    let shift = u32::from(index) * u32::from(element_bits);
+    let mask = if element_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << element_bits) - 1
+    };
+    ((register >> shift) as u64) & mask
+}
+
+fn write_lane(register: &mut u128, element_bits: u8, index: u8, value: u64) {
+    let shift = u32::from(index) * u32::from(element_bits);
+    let mask = if element_bits == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << element_bits) - 1
+    };
+    let shifted = mask << shift;
+    *register = (*register & !shifted) | ((u128::from(value) << shift) & shifted);
 }
 
 fn vfp_expand_imm(imm8: u8, precision: FpPrecision) -> u128 {
@@ -3527,6 +3610,118 @@ mod tests {
             )
             .unwrap();
             assert_eq!(it.registers.read_vector(0), 0);
+        });
+    }
+
+    fn copy(
+        q: bool,
+        op: VectorCopyOp,
+        element_bits: u8,
+        index: u8,
+        source_index: u8,
+    ) -> Instruction {
+        Instruction::VectorCopy {
+            q,
+            op,
+            element_bits,
+            index,
+            source_index,
+            rd: 0,
+            rn: 1,
+        }
+    }
+
+    #[test]
+    fn dup_general_replicates_a_word() {
+        with(|it| {
+            it.registers.x[1] = 0x1234_5678;
+            run(
+                it,
+                0x4e040c20,
+                copy(true, VectorCopyOp::DupGeneral, 32, 0, 0),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0x1234_5678, 32, 4));
+        });
+    }
+
+    #[test]
+    fn dup_general_replicates_a_byte() {
+        with(|it| {
+            it.registers.x[1] = 0xab;
+            run(
+                it,
+                0x4e010c20,
+                copy(true, VectorCopyOp::DupGeneral, 8, 0, 0),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0xab, 8, 16));
+        });
+    }
+
+    #[test]
+    fn dup_element_copies_one_lane_and_zeroes_the_rest() {
+        with(|it| {
+            it.registers.write_vector(1, replicate(0xdead_beef, 32, 4));
+            run(
+                it,
+                0x5e040420,
+                copy(true, VectorCopyOp::DupElement, 32, 0, 0),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::from(0xdead_beefu64));
+        });
+    }
+
+    #[test]
+    fn ins_general_writes_one_lane_and_keeps_the_others() {
+        with(|it| {
+            it.registers.write_vector(0, u128::MAX);
+            it.registers.x[1] = 0x1122_3344;
+            run(
+                it,
+                0x4e041c20,
+                copy(true, VectorCopyOp::InsGeneral, 32, 0, 0),
+            )
+            .unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                replicate(0xffff_ffff, 32, 4) & !u128::from(0xffff_ffffu64)
+                    | u128::from(0x1122_3344u64)
+            );
+        });
+    }
+
+    #[test]
+    fn ins_element_copies_between_lanes() {
+        with(|it| {
+            it.registers.write_vector(0, 0);
+            it.registers.write_vector(1, replicate(0xdead_beef, 32, 4));
+            run(
+                it,
+                0x6e041420,
+                copy(true, VectorCopyOp::InsElement, 32, 0, 0),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::from(0xdead_beefu64));
+        });
+    }
+
+    #[test]
+    fn umov_reads_a_lane_without_sign_extension() {
+        with(|it| {
+            it.registers.write_vector(1, replicate(0xffff_ffff, 32, 4));
+            run(it, 0x0e043c20, copy(false, VectorCopyOp::Umov, 32, 0, 0)).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff);
+        });
+    }
+
+    #[test]
+    fn smov_sign_extends_a_lane() {
+        with(|it| {
+            it.registers.write_vector(1, replicate(0xffff_ffff, 32, 4));
+            run(it, 0x4e042c20, copy(true, VectorCopyOp::Smov, 32, 0, 0)).unwrap();
+            assert_eq!(it.registers.x[0], u64::MAX);
         });
     }
 }
