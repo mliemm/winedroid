@@ -1,0 +1,1884 @@
+use crate::arm64::decode::{
+    decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, IndexMode, Instruction, LogicalOp,
+    MoveWideOp, OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp,
+};
+use crate::arm64::memory::{AddressSpace, Fault};
+use crate::arm64::regs::Registers;
+use crate::arm64::syscall::{SyscallHandler, SyscallOutcome};
+use crate::arm64::{mask_for, sign_extend, truncate_to, width, INSTRUCTION_SIZE};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    Returned { pc: u64 },
+    Syscall { pc: u64, number: u64 },
+    UnsupportedInstruction { pc: u64, word: u32 },
+    Fault { pc: u64, fault: Fault },
+    BudgetExhausted { pc: u64 },
+}
+
+impl StopReason {
+    pub fn pc(&self) -> u64 {
+        match self {
+            Self::Returned { pc }
+            | Self::Syscall { pc, .. }
+            | Self::UnsupportedInstruction { pc, .. }
+            | Self::Fault { pc, .. }
+            | Self::BudgetExhausted { pc } => *pc,
+        }
+    }
+}
+
+const TPIDR_EL0: (u8, u8, u8, u8, u8) = (3, 3, 13, 0, 2);
+const NZCV: (u8, u8, u8, u8, u8) = (3, 3, 4, 2, 0);
+const FPCR: (u8, u8, u8, u8, u8) = (3, 3, 4, 4, 0);
+const FPSR: (u8, u8, u8, u8, u8) = (3, 3, 4, 4, 1);
+
+pub struct Interpreter<'a> {
+    pub registers: Registers,
+    pub memory: &'a mut AddressSpace,
+    pub syscalls: &'a mut dyn SyscallHandler,
+    pub budget: u64,
+    pub executed: u64,
+    pub thread_pointer: u64,
+    pub word: u32,
+}
+
+impl<'a> Interpreter<'a> {
+    pub fn new(
+        registers: Registers,
+        memory: &'a mut AddressSpace,
+        syscalls: &'a mut dyn SyscallHandler,
+        budget: u64,
+    ) -> Self {
+        Self {
+            registers,
+            memory,
+            syscalls,
+            budget,
+            executed: 0,
+            thread_pointer: 0,
+            word: 0,
+        }
+    }
+
+    pub fn step(&mut self) -> Option<StopReason> {
+        let pc = self.registers.pc;
+        let word = match self.memory.read_u32(pc) {
+            Ok(word) => word,
+            Err(fault) => return Some(StopReason::Fault { pc, fault }),
+        };
+        self.word = word;
+        let Some(instruction) = decode(word) else {
+            crate::missing::record(
+                "AArch64 instruction",
+                &format!("undecoded word {word:#010x} at pc {pc:#x}"),
+            );
+            return Some(StopReason::UnsupportedInstruction { pc, word });
+        };
+        self.executed += 1;
+        self.execute(instruction).err()
+    }
+
+    pub fn run(&mut self) -> StopReason {
+        loop {
+            if self.executed >= self.budget {
+                return StopReason::BudgetExhausted {
+                    pc: self.registers.pc,
+                };
+            }
+            if let Some(reason) = self.step() {
+                return reason;
+            }
+        }
+    }
+
+    fn unsupported(&self, primitive: &str, what: &str) -> StopReason {
+        let pc = self.registers.pc;
+        crate::missing::record(
+            primitive,
+            &format!("{what} word {:#010x} at pc {pc:#x}", self.word),
+        );
+        StopReason::UnsupportedInstruction {
+            pc,
+            word: self.word,
+        }
+    }
+
+    fn fault(&self, fault: Fault) -> StopReason {
+        StopReason::Fault {
+            pc: self.registers.pc,
+            fault,
+        }
+    }
+
+    fn holds(&self, condition: Condition) -> bool {
+        let bits = condition.bits();
+        if bits >> 1 == 0b111 {
+            true
+        } else {
+            self.registers.condition_holds(bits)
+        }
+    }
+
+    fn branch_to(&mut self, target: u64) -> Result<(), StopReason> {
+        let pc = self.registers.pc;
+        self.registers.pc = target;
+        if target == 0 {
+            Err(StopReason::Returned { pc })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn load(&self, address: u64, size: u8) -> Result<u64, StopReason> {
+        let value = match size {
+            0 => self.memory.read_u8(address).map(u64::from),
+            1 => self.memory.read_u16(address).map(u64::from),
+            2 => self.memory.read_u32(address).map(u64::from),
+            _ => self.memory.read_u64(address),
+        };
+        value.map_err(|fault| self.fault(fault))
+    }
+
+    fn store(&mut self, address: u64, size: u8, value: u64) -> Result<(), StopReason> {
+        let result = match size {
+            0 => self.memory.write_u8(address, value as u8),
+            1 => self.memory.write_u16(address, value as u16),
+            2 => self.memory.write_u32(address, value as u32),
+            _ => self.memory.write_u64(address, value),
+        };
+        result.map_err(|fault| self.fault(fault))
+    }
+
+    fn single_transfer(
+        &mut self,
+        size: u8,
+        load: bool,
+        rt: u8,
+        address: u64,
+    ) -> Result<(), StopReason> {
+        let opc = if self.word & 0x3a00_0000 == 0x3800_0000 {
+            (self.word >> 22) & 0b11
+        } else {
+            u32::from(load)
+        };
+        if !load && opc & 0b10 == 0 {
+            return self.store(address, size, self.registers.read(rt));
+        }
+        match (size, opc) {
+            (3, 0b10) => Ok(()),
+            (_, 0b10) => {
+                let value = self.load(address, size)?;
+                let bits = 8u32 << size;
+                self.registers.write(rt, sign_extend(value, bits) as u64);
+                Ok(())
+            }
+            (_, 0b11) => {
+                let value = self.load(address, size)?;
+                let bits = 8u32 << size;
+                self.registers
+                    .write(rt, truncate_to(sign_extend(value, bits) as u64, false));
+                Ok(())
+            }
+            _ => {
+                let value = self.load(address, size)?;
+                self.registers.write(rt, value);
+                Ok(())
+            }
+        }
+    }
+
+    fn indexed_address(&self, rn: u8, offset: i64, mode: IndexMode) -> (u64, Option<u64>) {
+        let base = self.registers.read_sp(rn);
+        let moved = base.wrapping_add(offset as u64);
+        match mode {
+            IndexMode::Offset => (moved, None),
+            IndexMode::PreIndex => (moved, Some(moved)),
+            IndexMode::PostIndex => (base, Some(moved)),
+        }
+    }
+
+    fn system_register(
+        &mut self,
+        load: bool,
+        rt: u8,
+        key: (u8, u8, u8, u8, u8),
+    ) -> Result<(), StopReason> {
+        match (key, load) {
+            (TPIDR_EL0, true) => self.registers.write(rt, self.thread_pointer),
+            (TPIDR_EL0, false) => self.thread_pointer = self.registers.read(rt),
+            (NZCV, true) => self.registers.write(rt, u64::from(self.registers.nzcv())),
+            (NZCV, false) => self.registers.set_nzcv_bits(self.registers.read(rt) as u32),
+            (FPCR, true) => self.registers.write(rt, u64::from(self.registers.fpcr)),
+            (FPCR, false) => self.registers.fpcr = self.registers.read(rt) as u32,
+            (FPSR, true) => self.registers.write(rt, u64::from(self.registers.fpsr)),
+            (FPSR, false) => self.registers.fpsr = self.registers.read(rt) as u32,
+            ((op0, op1, crn, crm, op2), _) => {
+                let kind = if load { "MRS" } else { "MSR" };
+                crate::missing::record(
+                    "AArch64 system register",
+                    &format!(
+                        "{kind} S{op0}_{op1}_C{crn}_C{crm}_{op2} word {:#010x} at pc {:#x}",
+                        self.word, self.registers.pc
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn execute(&mut self, instruction: Instruction) -> Result<(), StopReason> {
+        let pc = self.registers.pc;
+        let next = pc.wrapping_add(INSTRUCTION_SIZE);
+        match instruction {
+            Instruction::AddSubImmediate {
+                sf,
+                sub,
+                set_flags,
+                rd,
+                rn,
+                imm,
+                shift12,
+            } => {
+                let right = truncate_to(if shift12 { imm << 12 } else { imm }, sf);
+                let left = truncate_to(self.registers.read_sp(rn), sf);
+                let result = add_sub(&mut self.registers, left, right, sub, set_flags, sf);
+                if set_flags {
+                    self.registers.write(rd, result);
+                } else {
+                    self.registers.write_sp(rd, result);
+                }
+            }
+            Instruction::AddSubShifted {
+                sf,
+                sub,
+                set_flags,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+            } => {
+                let left = truncate_to(self.registers.read(rn), sf);
+                let right = shift_value(self.registers.read(rm), shift, amount, sf);
+                let result = add_sub(&mut self.registers, left, right, sub, set_flags, sf);
+                self.registers.write(rd, result);
+            }
+            Instruction::AddSubExtended {
+                sf,
+                sub,
+                set_flags,
+                rd,
+                rn,
+                rm,
+                extend,
+                amount,
+            } => {
+                let left = truncate_to(self.registers.read_sp(rn), sf);
+                let right = truncate_to(extend.apply(self.registers.read(rm)) << (amount & 63), sf);
+                let result = add_sub(&mut self.registers, left, right, sub, set_flags, sf);
+                if set_flags {
+                    self.registers.write(rd, result);
+                } else {
+                    self.registers.write_sp(rd, result);
+                }
+            }
+            Instruction::LogicalImmediate {
+                sf,
+                op,
+                rd,
+                rn,
+                imm,
+            } => {
+                let left = truncate_to(self.registers.read(rn), sf);
+                let result = truncate_to(logical(op, left, imm), sf);
+                if op == LogicalOp::Ands {
+                    self.registers.set_logical_flags(result, sf);
+                    self.registers.write(rd, result);
+                } else {
+                    self.registers.write_sp(rd, result);
+                }
+            }
+            Instruction::LogicalShifted {
+                sf,
+                op,
+                negate,
+                set_flags,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+            } => {
+                let left = truncate_to(self.registers.read(rn), sf);
+                let mut right = shift_value(self.registers.read(rm), shift, amount, sf);
+                if negate {
+                    right = truncate_to(!right, sf);
+                }
+                let result = truncate_to(logical(op, left, right), sf);
+                if set_flags || op == LogicalOp::Ands {
+                    self.registers.set_logical_flags(result, sf);
+                }
+                self.registers.write(rd, result);
+            }
+            Instruction::MoveWide {
+                sf,
+                op,
+                rd,
+                imm,
+                shift,
+            } => {
+                let bits = u32::from(if shift < 4 { shift * 16 } else { shift }) & 63;
+                let placed = u64::from(imm) << bits;
+                let result = match op {
+                    MoveWideOp::Movz => placed,
+                    MoveWideOp::Movn => !placed,
+                    MoveWideOp::Movk => (self.registers.read(rd) & !(0xffffu64 << bits)) | placed,
+                };
+                self.registers.write(rd, truncate_to(result, sf));
+            }
+            Instruction::Bitfield {
+                sf,
+                op,
+                rd,
+                rn,
+                immr,
+                imms,
+            } => {
+                let destination = self.registers.read(rd);
+                let source = self.registers.read(rn);
+                let result = bitfield(op, sf, destination, source, immr, imms);
+                self.registers.write(rd, result);
+            }
+            Instruction::Extract {
+                sf,
+                rd,
+                rn,
+                rm,
+                lsb,
+            } => {
+                let bits = width(sf);
+                let lsb = u32::from(lsb) & (bits - 1);
+                let high = truncate_to(self.registers.read(rn), sf);
+                let low = truncate_to(self.registers.read(rm), sf);
+                let result = if lsb == 0 {
+                    low
+                } else {
+                    (low >> lsb) | (high << (bits - lsb))
+                };
+                self.registers.write(rd, truncate_to(result, sf));
+            }
+            Instruction::PcRelative { page, rd, offset } => {
+                let base = if page { pc & !0xfff } else { pc };
+                self.registers.write(rd, base.wrapping_add(offset as u64));
+            }
+            Instruction::ConditionalSelect {
+                sf,
+                op,
+                rd,
+                rn,
+                rm,
+                condition,
+            } => {
+                let result = if self.holds(condition) {
+                    self.registers.read(rn)
+                } else {
+                    let value = self.registers.read(rm);
+                    match op {
+                        CondSelectOp::Csel => value,
+                        CondSelectOp::Csinc => value.wrapping_add(1),
+                        CondSelectOp::Csinv => !value,
+                        CondSelectOp::Csneg => value.wrapping_neg(),
+                    }
+                };
+                self.registers.write(rd, truncate_to(result, sf));
+            }
+            Instruction::ConditionalCompare {
+                sf,
+                negate,
+                set_flags: _,
+                rd,
+                rn,
+                rm,
+                condition,
+            } => {
+                if self.holds(condition) {
+                    let left = truncate_to(self.registers.read(rn), sf);
+                    let immediate_form = self.word & 0x3fe0_0c10 == 0x3a40_0800;
+                    let right = if immediate_form {
+                        u64::from(rm & 0x1f)
+                    } else {
+                        truncate_to(self.registers.read(rm), sf)
+                    };
+                    add_sub(&mut self.registers, left, right, !negate, true, sf);
+                } else {
+                    self.registers.set_nzcv_bits(u32::from(rd & 0xf) << 28);
+                }
+            }
+            Instruction::OneSource { sf, op, rd, rn } => {
+                let value = truncate_to(self.registers.read(rn), sf);
+                let result = one_source(op, sf, value);
+                self.registers.write(rd, result);
+            }
+            Instruction::TwoSource { sf, op, rd, rn, rm } => {
+                let left = truncate_to(self.registers.read(rn), sf);
+                let right = truncate_to(self.registers.read(rm), sf);
+                let result = two_source(op, sf, left, right);
+                self.registers.write(rd, truncate_to(result, sf));
+            }
+            Instruction::ThreeSource {
+                sf,
+                op,
+                rd,
+                rn,
+                rm,
+                ra,
+            } => {
+                let n = self.registers.read(rn);
+                let m = self.registers.read(rm);
+                let a = self.registers.read(ra);
+                let result = three_source(op, sf, n, m, a);
+                self.registers.write(rd, result);
+            }
+            Instruction::LoadStoreUnsignedOffset {
+                size,
+                vector,
+                load,
+                rt,
+                rn,
+                offset,
+            } => {
+                if vector {
+                    return Err(self.unsupported("AArch64 SIMD load/store", "vector LDR/STR"));
+                }
+                let address = self.registers.read_sp(rn).wrapping_add(offset);
+                self.single_transfer(size, load, rt, address)?;
+            }
+            Instruction::LoadStoreUnscaled {
+                size,
+                vector,
+                load,
+                rt,
+                rn,
+                offset,
+                mode,
+            } => {
+                if vector {
+                    return Err(self.unsupported("AArch64 SIMD load/store", "vector LDUR/STUR"));
+                }
+                let (address, writeback) = self.indexed_address(rn, offset, mode);
+                self.single_transfer(size, load, rt, address)?;
+                if let Some(value) = writeback {
+                    self.registers.write_sp(rn, value);
+                }
+            }
+            Instruction::LoadStoreRegisterOffset {
+                size,
+                vector,
+                load,
+                rt,
+                rn,
+                rm,
+                extend,
+                amount,
+            } => {
+                if vector {
+                    return Err(self
+                        .unsupported("AArch64 SIMD load/store", "vector register offset LDR/STR"));
+                }
+                let index = extend.apply(self.registers.read(rm)) << (amount & 63);
+                let address = self.registers.read_sp(rn).wrapping_add(index);
+                self.single_transfer(size, load, rt, address)?;
+            }
+            Instruction::LoadStorePair {
+                size,
+                vector,
+                load,
+                rt,
+                rt2,
+                rn,
+                offset,
+                mode,
+            } => {
+                if vector {
+                    return Err(self.unsupported("AArch64 SIMD load/store", "vector LDP/STP"));
+                }
+                let (address, writeback) = self.indexed_address(rn, offset, mode);
+                let second = address.wrapping_add(Instruction::access_size(size));
+                if load {
+                    let signed = self.word & 0xfc40_0000 == 0x6840_0000;
+                    let first_value = self.load(address, size)?;
+                    let second_value = self.load(second, size)?;
+                    let widen = |value: u64| {
+                        if signed {
+                            sign_extend(value, 8u32 << size) as u64
+                        } else {
+                            value
+                        }
+                    };
+                    self.registers.write(rt, widen(first_value));
+                    self.registers.write(rt2, widen(second_value));
+                } else {
+                    let first_value = self.registers.read(rt);
+                    let second_value = self.registers.read(rt2);
+                    self.store(address, size, first_value)?;
+                    self.store(second, size, second_value)?;
+                }
+                if let Some(value) = writeback {
+                    self.registers.write_sp(rn, value);
+                }
+            }
+            Instruction::LoadStoreLiteral {
+                size,
+                vector,
+                load,
+                rt,
+                offset,
+            } => {
+                if vector {
+                    return Err(self.unsupported("AArch64 SIMD load/store", "vector LDR literal"));
+                }
+                let address = pc.wrapping_add(offset as u64);
+                if load {
+                    let literal_word = self.word & 0x3b00_0000 == 0x1800_0000;
+                    let opc = if literal_word {
+                        (self.word >> 30) & 0b11
+                    } else {
+                        0
+                    };
+                    match opc {
+                        0b10 => {
+                            let value = self.load(address, 2)?;
+                            self.registers.write(rt, sign_extend(value, 32) as u64);
+                        }
+                        0b11 => {}
+                        _ => {
+                            let value = self.load(address, size)?;
+                            self.registers.write(rt, value);
+                        }
+                    }
+                } else {
+                    return Err(self.unsupported("AArch64 instruction", "store literal"));
+                }
+            }
+            Instruction::Branch { link, offset } => {
+                if link {
+                    self.registers.write(30, next);
+                }
+                return self.branch_to(pc.wrapping_add(offset as u64));
+            }
+            Instruction::BranchConditional { offset, condition } => {
+                if self.holds(condition) {
+                    return self.branch_to(pc.wrapping_add(offset as u64));
+                }
+            }
+            Instruction::CompareAndBranch {
+                sf,
+                nonzero,
+                rt,
+                offset,
+            } => {
+                let value = truncate_to(self.registers.read(rt), sf);
+                if (value != 0) == nonzero {
+                    return self.branch_to(pc.wrapping_add(offset as u64));
+                }
+            }
+            Instruction::TestAndBranch {
+                nonzero,
+                rt,
+                bit,
+                offset,
+            } => {
+                let set = (self.registers.read(rt) >> (bit & 63)) & 1 != 0;
+                if set == nonzero {
+                    return self.branch_to(pc.wrapping_add(offset as u64));
+                }
+            }
+            Instruction::BranchRegister { link, rn } => {
+                let target = self.registers.read(rn);
+                if link {
+                    self.registers.write(30, next);
+                }
+                return self.branch_to(target);
+            }
+            Instruction::Exception { op, imm16 } => match op {
+                ExceptionOp::Svc => {
+                    let number = self.registers.read(8);
+                    let outcome = self
+                        .syscalls
+                        .syscall(number, &mut self.registers, self.memory);
+                    self.registers.pc = next;
+                    if outcome == SyscallOutcome::Stop {
+                        return Err(StopReason::Syscall { pc, number });
+                    }
+                    return Ok(());
+                }
+                ExceptionOp::Brk => {
+                    return Err(self.unsupported("AArch64 BRK", &format!("BRK #{imm16:#x}")));
+                }
+                ExceptionOp::Hlt => {
+                    return Err(self.unsupported("AArch64 HLT", &format!("HLT #{imm16:#x}")));
+                }
+                ExceptionOp::Hvc => {
+                    return Err(self.unsupported("AArch64 HVC", &format!("HVC #{imm16:#x}")));
+                }
+                ExceptionOp::Smc => {
+                    return Err(self.unsupported("AArch64 SMC", &format!("SMC #{imm16:#x}")));
+                }
+            },
+            Instruction::SystemRegister {
+                load,
+                rt,
+                op0,
+                op1,
+                crn,
+                crm,
+                op2,
+            } => {
+                self.system_register(load, rt, (op0, op1, crn, crm, op2))?;
+            }
+            Instruction::System { op } => match op {
+                SystemOp::Nop
+                | SystemOp::Yield
+                | SystemOp::Wfe
+                | SystemOp::Wfi
+                | SystemOp::Sev
+                | SystemOp::Sevl
+                | SystemOp::Dmb
+                | SystemOp::Dsb
+                | SystemOp::Isb
+                | SystemOp::Clrex
+                | SystemOp::Hint(_) => {}
+            },
+        }
+        self.registers.pc = next;
+        Ok(())
+    }
+
+    pub fn call(&mut self, target: u64, arguments: &[u64]) -> Result<u64, StopReason> {
+        for (index, value) in arguments.iter().enumerate().take(8) {
+            self.registers.write(index as u8, *value);
+        }
+        self.registers.x[30] = 0;
+        self.registers.pc = target;
+        match self.run() {
+            StopReason::Returned { .. } => Ok(self.registers.x[0]),
+            other => Err(other),
+        }
+    }
+}
+
+fn add_sub(
+    registers: &mut Registers,
+    left: u64,
+    right: u64,
+    sub: bool,
+    set_flags: bool,
+    sf: bool,
+) -> u64 {
+    let result = if sub {
+        truncate_to(left.wrapping_sub(right), sf)
+    } else {
+        truncate_to(left.wrapping_add(right), sf)
+    };
+    if set_flags {
+        if sub {
+            registers.set_sub_flags(left, right, result, sf);
+        } else {
+            registers.set_add_flags(left, right, result, sf);
+        }
+    }
+    result
+}
+
+fn logical(op: LogicalOp, left: u64, right: u64) -> u64 {
+    match op {
+        LogicalOp::And | LogicalOp::Ands => left & right,
+        LogicalOp::Orr => left | right,
+        LogicalOp::Eor => left ^ right,
+    }
+}
+
+fn rotate_right(value: u64, amount: u32, sf: bool) -> u64 {
+    let bits = width(sf);
+    let value = truncate_to(value, sf);
+    let amount = amount % bits;
+    if amount == 0 {
+        value
+    } else {
+        truncate_to((value >> amount) | (value << (bits - amount)), sf)
+    }
+}
+
+fn shift_value(value: u64, shift: Shift, amount: u8, sf: bool) -> u64 {
+    let bits = width(sf);
+    let amount = u32::from(amount) & (bits - 1);
+    let value = truncate_to(value, sf);
+    match shift {
+        Shift::Lsl => truncate_to(value << amount, sf),
+        Shift::Lsr => value >> amount,
+        Shift::Asr => truncate_to((sign_extend(value, bits) >> amount) as u64, sf),
+        Shift::Ror => rotate_right(value, amount, sf),
+    }
+}
+
+fn ones(count: u32) -> u64 {
+    if count >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    }
+}
+
+fn bitfield(op: BitfieldOp, sf: bool, destination: u64, source: u64, immr: u8, imms: u8) -> u64 {
+    let bits = width(sf);
+    let r = u32::from(immr) & (bits - 1);
+    let s = u32::from(imms) & (bits - 1);
+    let d = s.wrapping_sub(r) & (bits - 1);
+    let wmask = rotate_right(ones(s + 1), r, sf);
+    let tmask = ones(d + 1) & mask_for(sf);
+    let rotated = rotate_right(source, r, sf);
+    let result = match op {
+        BitfieldOp::Bfm => {
+            let bottom = (destination & !wmask) | (rotated & wmask);
+            (destination & !tmask) | (bottom & tmask)
+        }
+        BitfieldOp::Ubfm => rotated & wmask & tmask,
+        BitfieldOp::Sbfm => {
+            let bottom = rotated & wmask;
+            let top = if (source >> s) & 1 != 0 { u64::MAX } else { 0 };
+            (top & !tmask) | (bottom & tmask)
+        }
+    };
+    truncate_to(result, sf)
+}
+
+fn one_source(op: OneSourceOp, sf: bool, value: u64) -> u64 {
+    if sf {
+        match op {
+            OneSourceOp::Rbit => value.reverse_bits(),
+            OneSourceOp::Rev16 => {
+                ((value & 0x00ff_00ff_00ff_00ff) << 8) | ((value >> 8) & 0x00ff_00ff_00ff_00ff)
+            }
+            OneSourceOp::Rev32 => {
+                let low = (value as u32).swap_bytes() as u64;
+                let high = ((value >> 32) as u32).swap_bytes() as u64;
+                (high << 32) | low
+            }
+            OneSourceOp::Rev => value.swap_bytes(),
+            OneSourceOp::Clz => u64::from(value.leading_zeros()),
+            OneSourceOp::Cls => {
+                let magnitude = if (value as i64) < 0 { !value } else { value };
+                u64::from(magnitude.leading_zeros() - 1)
+            }
+        }
+    } else {
+        let value = value as u32;
+        let result = match op {
+            OneSourceOp::Rbit => value.reverse_bits(),
+            OneSourceOp::Rev16 => ((value & 0x00ff_00ff) << 8) | ((value >> 8) & 0x00ff_00ff),
+            OneSourceOp::Rev32 | OneSourceOp::Rev => value.swap_bytes(),
+            OneSourceOp::Clz => value.leading_zeros(),
+            OneSourceOp::Cls => {
+                let magnitude = if (value as i32) < 0 { !value } else { value };
+                magnitude.leading_zeros() - 1
+            }
+        };
+        u64::from(result)
+    }
+}
+
+fn two_source(op: TwoSourceOp, sf: bool, left: u64, right: u64) -> u64 {
+    let bits = u64::from(width(sf));
+    match op {
+        TwoSourceOp::Udiv => {
+            if right == 0 {
+                0
+            } else {
+                left / right
+            }
+        }
+        TwoSourceOp::Sdiv => {
+            if right == 0 {
+                0
+            } else if sf {
+                (left as i64).wrapping_div(right as i64) as u64
+            } else {
+                (left as u32 as i32).wrapping_div(right as u32 as i32) as u32 as u64
+            }
+        }
+        TwoSourceOp::Lslv => left << (right % bits),
+        TwoSourceOp::Lsrv => left >> (right % bits),
+        TwoSourceOp::Asrv => (sign_extend(left, bits as u32) >> (right % bits)) as u64,
+        TwoSourceOp::Rorv => rotate_right(left, (right % bits) as u32, sf),
+    }
+}
+
+fn three_source(op: ThreeSourceOp, sf: bool, n: u64, m: u64, a: u64) -> u64 {
+    let signed_word = |value: u64| sign_extend(value & 0xffff_ffff, 32) as u64;
+    let unsigned_word = |value: u64| value & 0xffff_ffff;
+    match op {
+        ThreeSourceOp::Madd => truncate_to(a.wrapping_add(n.wrapping_mul(m)), sf),
+        ThreeSourceOp::Msub => truncate_to(a.wrapping_sub(n.wrapping_mul(m)), sf),
+        ThreeSourceOp::Smaddl => a.wrapping_add(signed_word(n).wrapping_mul(signed_word(m))),
+        ThreeSourceOp::Smsubl => a.wrapping_sub(signed_word(n).wrapping_mul(signed_word(m))),
+        ThreeSourceOp::Umaddl => a.wrapping_add(unsigned_word(n).wrapping_mul(unsigned_word(m))),
+        ThreeSourceOp::Umsubl => a.wrapping_sub(unsigned_word(n).wrapping_mul(unsigned_word(m))),
+        ThreeSourceOp::Smulh => ((i128::from(n as i64) * i128::from(m as i64)) >> 64) as u64,
+        ThreeSourceOp::Umulh => ((u128::from(n) * u128::from(m)) >> 64) as u64,
+    }
+}
+
+pub fn syscall_outcome_continues(outcome: SyscallOutcome) -> bool {
+    matches!(outcome, SyscallOutcome::Continue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arm64::decode::{ExceptionOp, Extend, IndexMode, OneSourceOp};
+    use crate::arm64::memory::Permissions;
+    use crate::arm64::regs::{NZCV_C, NZCV_N, NZCV_V, NZCV_Z};
+    use crate::arm64::syscall::RecordingSyscalls;
+
+    const TEXT: u64 = 0x1000;
+    const DATA: u64 = 0x8000;
+
+    struct StoppingSyscalls {
+        numbers: Vec<u64>,
+    }
+
+    impl SyscallHandler for StoppingSyscalls {
+        fn syscall(
+            &mut self,
+            number: u64,
+            _registers: &mut Registers,
+            _memory: &mut AddressSpace,
+        ) -> SyscallOutcome {
+            self.numbers.push(number);
+            SyscallOutcome::Stop
+        }
+    }
+
+    fn space() -> AddressSpace {
+        let mut memory = AddressSpace::new();
+        memory
+            .map(TEXT, 0x1000, Permissions::READ_WRITE_EXECUTE, "text")
+            .unwrap();
+        memory
+            .map(DATA, 0x1000, Permissions::READ_WRITE, "data")
+            .unwrap();
+        memory
+    }
+
+    fn with<F: FnOnce(&mut Interpreter)>(f: F) {
+        let mut memory = space();
+        let mut syscalls = RecordingSyscalls::default();
+        let mut interpreter = Interpreter::new(Registers::new(), &mut memory, &mut syscalls, 64);
+        interpreter.registers.pc = TEXT;
+        f(&mut interpreter);
+    }
+
+    fn run(
+        interpreter: &mut Interpreter,
+        word: u32,
+        instruction: Instruction,
+    ) -> Result<(), StopReason> {
+        interpreter.word = word;
+        interpreter.execute(instruction)
+    }
+
+    #[test]
+    fn add_immediate_sets_carry_from_the_encoding() {
+        with(|it| {
+            it.registers.x[1] = u64::MAX;
+            let adds = Instruction::AddSubImmediate {
+                sf: true,
+                sub: false,
+                set_flags: true,
+                rd: 0,
+                rn: 1,
+                imm: 1,
+                shift12: false,
+            };
+            run(it, 0xb100_0420, adds).unwrap();
+            assert_eq!(it.registers.x[0], 0);
+            assert_eq!(it.registers.nzcv(), NZCV_Z | NZCV_C);
+            assert_eq!(it.registers.pc, TEXT + 4);
+        });
+    }
+
+    #[test]
+    fn sub_immediate_without_flags_writes_sp_from_the_encoding() {
+        with(|it| {
+            it.registers.sp = 0x9000;
+            let sub = Instruction::AddSubImmediate {
+                sf: true,
+                sub: true,
+                set_flags: false,
+                rd: 31,
+                rn: 31,
+                imm: 0x10,
+                shift12: false,
+            };
+            run(it, 0xd100_43ff, sub).unwrap();
+            assert_eq!(it.registers.sp, 0x8ff0);
+            assert_eq!(it.registers.nzcv(), 0);
+        });
+    }
+
+    #[test]
+    fn add_immediate_shift12_scales_by_4096_from_the_encoding() {
+        with(|it| {
+            it.registers.x[3] = 5;
+            let add = Instruction::AddSubImmediate {
+                sf: true,
+                sub: false,
+                set_flags: false,
+                rd: 2,
+                rn: 3,
+                imm: 1,
+                shift12: true,
+            };
+            run(it, 0x9140_0462, add).unwrap();
+            assert_eq!(it.registers.x[2], 0x1005);
+        });
+    }
+
+    #[test]
+    fn add_shifted_lsl_and_subs_word_borrow_from_the_arm_pseudocode() {
+        with(|it| {
+            it.registers.x[1] = 1;
+            it.registers.x[2] = 2;
+            let add = Instruction::AddSubShifted {
+                sf: true,
+                sub: false,
+                set_flags: false,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                shift: Shift::Lsl,
+                amount: 3,
+            };
+            run(it, 0x8b02_0c20, add).unwrap();
+            assert_eq!(it.registers.x[0], 17);
+            let subs = Instruction::AddSubShifted {
+                sf: false,
+                sub: true,
+                set_flags: true,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                shift: Shift::Lsl,
+                amount: 0,
+            };
+            run(it, 0x6b02_0020, subs).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff);
+            assert_eq!(it.registers.nzcv(), NZCV_N);
+        });
+    }
+
+    #[test]
+    fn shift_amount_is_masked_to_the_operand_width_from_the_arm_pseudocode() {
+        with(|it| {
+            it.registers.x[2] = 1;
+            let add = Instruction::AddSubShifted {
+                sf: false,
+                sub: false,
+                set_flags: false,
+                rd: 0,
+                rn: 31,
+                rm: 2,
+                shift: Shift::Lsl,
+                amount: 33,
+            };
+            run(it, 0, add).unwrap();
+            assert_eq!(it.registers.x[0], 2);
+        });
+    }
+
+    #[test]
+    fn add_extended_uxtw_shift_uses_sp_base_from_the_encoding() {
+        with(|it| {
+            it.registers.sp = 0x8000;
+            it.registers.x[1] = 0xffff_ffff_0000_0003;
+            let add = Instruction::AddSubExtended {
+                sf: true,
+                sub: false,
+                set_flags: false,
+                rd: 0,
+                rn: 31,
+                rm: 1,
+                extend: Extend::Uxtw,
+                amount: 2,
+            };
+            run(it, 0x8b21_4be0, add).unwrap();
+            assert_eq!(it.registers.x[0], 0x800c);
+        });
+    }
+
+    #[test]
+    fn logical_shifted_eor_ands_and_orn_from_the_arm_pseudocode() {
+        with(|it| {
+            it.registers.x[1] = 0xff00;
+            it.registers.x[2] = 0xf0f0;
+            let eor = Instruction::LogicalShifted {
+                sf: true,
+                op: LogicalOp::Eor,
+                negate: false,
+                set_flags: false,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                shift: Shift::Lsr,
+                amount: 4,
+            };
+            run(it, 0xca42_1020, eor).unwrap();
+            assert_eq!(it.registers.x[0], 0xff00 ^ 0x0f0f);
+            it.registers.x[2] = 0x00ff;
+            let ands = Instruction::LogicalShifted {
+                sf: false,
+                op: LogicalOp::Ands,
+                negate: false,
+                set_flags: true,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                shift: Shift::Lsl,
+                amount: 0,
+            };
+            run(it, 0x6a02_0020, ands).unwrap();
+            assert_eq!(it.registers.x[0], 0);
+            assert_eq!(it.registers.nzcv(), NZCV_Z);
+            let mvn = Instruction::LogicalShifted {
+                sf: true,
+                op: LogicalOp::Orr,
+                negate: true,
+                set_flags: false,
+                rd: 0,
+                rn: 31,
+                rm: 1,
+                shift: Shift::Lsl,
+                amount: 0,
+            };
+            run(it, 0xaa21_03e0, mvn).unwrap();
+            assert_eq!(it.registers.x[0], !0xff00u64);
+        });
+    }
+
+    #[test]
+    fn logical_immediate_orr_can_write_sp_from_the_encoding() {
+        with(|it| {
+            let orr = Instruction::LogicalImmediate {
+                sf: true,
+                op: LogicalOp::Orr,
+                rd: 31,
+                rn: 31,
+                imm: 0xff0,
+            };
+            run(it, 0, orr).unwrap();
+            assert_eq!(it.registers.sp, 0xff0);
+        });
+    }
+
+    #[test]
+    fn move_wide_movz_movk_movn_from_the_encoding() {
+        with(|it| {
+            let movz = Instruction::MoveWide {
+                sf: true,
+                op: MoveWideOp::Movz,
+                rd: 0,
+                imm: 0x1234,
+                shift: 1,
+            };
+            run(it, 0xd2a2_4680, movz).unwrap();
+            assert_eq!(it.registers.x[0], 0x1234_0000);
+            let movk = Instruction::MoveWide {
+                sf: true,
+                op: MoveWideOp::Movk,
+                rd: 0,
+                imm: 0xabcd,
+                shift: 32,
+            };
+            run(it, 0xf2d5_79a0, movk).unwrap();
+            assert_eq!(it.registers.x[0], 0xabcd_1234_0000);
+            it.registers.x[1] = u64::MAX;
+            let movn = Instruction::MoveWide {
+                sf: false,
+                op: MoveWideOp::Movn,
+                rd: 1,
+                imm: 0,
+                shift: 0,
+            };
+            run(it, 0x1280_0001, movn).unwrap();
+            assert_eq!(it.registers.x[1], 0xffff_ffff);
+        });
+    }
+
+    fn bitfield_result(
+        sf: bool,
+        op: BitfieldOp,
+        rd_value: u64,
+        rn_value: u64,
+        immr: u8,
+        imms: u8,
+    ) -> u64 {
+        let mut out = 0;
+        with(|it| {
+            it.registers.x[0] = rd_value;
+            it.registers.x[1] = rn_value;
+            let instruction = Instruction::Bitfield {
+                sf,
+                op,
+                rd: 0,
+                rn: 1,
+                immr,
+                imms,
+            };
+            run(it, 0, instruction).unwrap();
+            out = it.registers.x[0];
+        });
+        out
+    }
+
+    #[test]
+    fn bitfield_aliases_match_the_arm_pseudocode() {
+        let value = 0x1234_5678_9abc_def0u64;
+        assert_eq!(
+            bitfield_result(true, BitfieldOp::Ubfm, 0, value, 4, 63),
+            value >> 4
+        );
+        assert_eq!(
+            bitfield_result(true, BitfieldOp::Ubfm, 0, value, 60, 59),
+            value << 4
+        );
+        assert_eq!(
+            bitfield_result(true, BitfieldOp::Ubfm, 0, value, 8, 15),
+            0xde
+        );
+        assert_eq!(
+            bitfield_result(true, BitfieldOp::Sbfm, 0, 0x80, 0, 7),
+            0xffff_ffff_ffff_ff80
+        );
+        assert_eq!(
+            bitfield_result(true, BitfieldOp::Sbfm, 0, 1u64 << 63, 4, 63),
+            0xf800_0000_0000_0000
+        );
+        assert_eq!(
+            bitfield_result(false, BitfieldOp::Bfm, 0xffff_ffff, 5, 24, 3),
+            0xffff_f5ff
+        );
+        assert_eq!(
+            bitfield_result(false, BitfieldOp::Sbfm, 0, 0x8, 28, 3),
+            0xffff_ff80
+        );
+    }
+
+    fn select(op: CondSelectOp, zero: bool) -> u64 {
+        let mut out = 0;
+        with(|it| {
+            it.registers.x[1] = 10;
+            it.registers.x[2] = 20;
+            it.registers.set_nzcv(false, zero, false, false);
+            let instruction = Instruction::ConditionalSelect {
+                sf: true,
+                op,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                condition: Condition::Ne,
+            };
+            run(it, 0, instruction).unwrap();
+            out = it.registers.x[0];
+        });
+        out
+    }
+
+    #[test]
+    fn conditional_select_variants_from_the_arm_pseudocode() {
+        assert_eq!(select(CondSelectOp::Csel, false), 10);
+        assert_eq!(select(CondSelectOp::Csel, true), 20);
+        assert_eq!(select(CondSelectOp::Csinc, true), 21);
+        assert_eq!(select(CondSelectOp::Csinv, true), !20u64);
+        assert_eq!(select(CondSelectOp::Csneg, true), 20u64.wrapping_neg());
+        assert_eq!(select(CondSelectOp::Csinc, false), 10);
+    }
+
+    #[test]
+    fn conditional_compare_immediate_and_register_from_the_encoding() {
+        with(|it| {
+            it.registers.x[1] = 5;
+            let ccmp = Instruction::ConditionalCompare {
+                sf: true,
+                negate: false,
+                set_flags: true,
+                rd: 0b0010,
+                rn: 1,
+                rm: 5,
+                condition: Condition::Ne,
+            };
+            it.registers.set_nzcv(false, false, false, false);
+            run(it, 0xfa45_1822, ccmp).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_Z | NZCV_C);
+            it.registers.set_nzcv(false, true, false, false);
+            run(it, 0xfa45_1822, ccmp).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_C);
+            it.registers.x[1] = 3;
+            it.registers.x[2] = 5;
+            let register_form = Instruction::ConditionalCompare {
+                sf: true,
+                negate: false,
+                set_flags: true,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                condition: Condition::Eq,
+            };
+            it.registers.set_nzcv(false, true, false, false);
+            run(it, 0xfa42_0020, register_form).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_N);
+            it.registers.x[1] = i64::MAX as u64;
+            it.registers.x[2] = 1;
+            let ccmn = Instruction::ConditionalCompare {
+                sf: true,
+                negate: true,
+                set_flags: true,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                condition: Condition::Al,
+            };
+            run(it, 0xba42_e020, ccmn).unwrap();
+            assert_eq!(it.registers.nzcv(), NZCV_N | NZCV_V);
+        });
+    }
+
+    fn three(op: ThreeSourceOp, sf: bool, n: u64, m: u64, a: u64) -> u64 {
+        let mut out = 0;
+        with(|it| {
+            it.registers.x[1] = n;
+            it.registers.x[2] = m;
+            it.registers.x[3] = a;
+            let instruction = Instruction::ThreeSource {
+                sf,
+                op,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                ra: 3,
+            };
+            run(it, 0, instruction).unwrap();
+            out = it.registers.x[0];
+        });
+        out
+    }
+
+    #[test]
+    fn three_source_multiply_widening_from_the_arm_pseudocode() {
+        assert_eq!(three(ThreeSourceOp::Madd, true, 6, 7, 8), 50);
+        assert_eq!(three(ThreeSourceOp::Msub, true, 6, 7, 50), 8);
+        assert_eq!(
+            three(ThreeSourceOp::Madd, false, 0x1_0000_0002, 0x8000_0000, 0),
+            0
+        );
+        assert_eq!(
+            three(ThreeSourceOp::Smaddl, true, 0xffff_fffe, 3, 0),
+            (-6i64) as u64
+        );
+        assert_eq!(three(ThreeSourceOp::Smsubl, true, 0xffff_fffe, 3, 0), 6);
+        assert_eq!(
+            three(ThreeSourceOp::Umaddl, true, 0xffff_fffe, 3, 1),
+            0x2_ffff_fffb
+        );
+        assert_eq!(three(ThreeSourceOp::Umsubl, true, 2, 3, 10), 4);
+        assert_eq!(three(ThreeSourceOp::Umulh, true, u64::MAX, 2, 0), 1);
+        assert_eq!(three(ThreeSourceOp::Smulh, true, u64::MAX, 2, 0), u64::MAX);
+    }
+
+    #[test]
+    fn load_store_pair_pre_and_post_index_writeback_from_the_encoding() {
+        with(|it| {
+            it.registers.sp = 0x9000;
+            it.registers.x[1] = 0x1111;
+            it.registers.x[2] = 0x2222;
+            let stp = Instruction::LoadStorePair {
+                size: 3,
+                vector: false,
+                load: false,
+                rt: 1,
+                rt2: 2,
+                rn: 31,
+                offset: -16,
+                mode: IndexMode::PreIndex,
+            };
+            run(it, 0xa9bf_0be1, stp).unwrap();
+            assert_eq!(it.registers.sp, 0x8ff0);
+            assert_eq!(it.memory.read_u64(0x8ff0), Ok(0x1111));
+            assert_eq!(it.memory.read_u64(0x8ff8), Ok(0x2222));
+            let ldp = Instruction::LoadStorePair {
+                size: 3,
+                vector: false,
+                load: true,
+                rt: 3,
+                rt2: 4,
+                rn: 31,
+                offset: 16,
+                mode: IndexMode::PostIndex,
+            };
+            run(it, 0xa8c1_13e3, ldp).unwrap();
+            assert_eq!(it.registers.x[3], 0x1111);
+            assert_eq!(it.registers.x[4], 0x2222);
+            assert_eq!(it.registers.sp, 0x9000);
+        });
+    }
+
+    #[test]
+    fn ldpsw_sign_extends_both_words_from_the_encoding() {
+        with(|it| {
+            it.registers.x[2] = DATA;
+            it.memory.write_u32(DATA, 0xffff_fffe).unwrap();
+            it.memory.write_u32(DATA + 4, 7).unwrap();
+            let ldpsw = Instruction::LoadStorePair {
+                size: 2,
+                vector: false,
+                load: true,
+                rt: 0,
+                rt2: 1,
+                rn: 2,
+                offset: 0,
+                mode: IndexMode::Offset,
+            };
+            run(it, 0x6940_0440, ldpsw).unwrap();
+            assert_eq!(it.registers.x[0], (-2i64) as u64);
+            assert_eq!(it.registers.x[1], 7);
+        });
+    }
+
+    fn unsigned_offset(size: u8, load: bool, rt: u8, offset: u64) -> Instruction {
+        Instruction::LoadStoreUnsignedOffset {
+            size,
+            vector: false,
+            load,
+            rt,
+            rn: 2,
+            offset,
+        }
+    }
+
+    #[test]
+    fn load_store_unsigned_offset_sizes_and_signedness_from_the_encoding() {
+        with(|it| {
+            it.registers.x[2] = DATA;
+            it.registers.x[1] = 0x8081_8283;
+            run(it, 0xb900_0441, unsigned_offset(2, false, 1, 4)).unwrap();
+            assert_eq!(it.memory.read_u32(DATA + 4), Ok(0x8081_8283));
+            run(it, 0x3940_1043, unsigned_offset(0, true, 3, 4)).unwrap();
+            assert_eq!(it.registers.x[3], 0x83);
+            run(it, 0x3980_1044, unsigned_offset(0, true, 4, 4)).unwrap();
+            assert_eq!(it.registers.x[4], 0xffff_ffff_ffff_ff83);
+            run(it, 0x3980_1047, unsigned_offset(0, false, 7, 4)).unwrap();
+            assert_eq!(it.registers.x[7], 0xffff_ffff_ffff_ff83);
+            run(it, 0x79c0_0c45, unsigned_offset(1, true, 5, 6)).unwrap();
+            assert_eq!(it.registers.x[5], 0xffff_8081);
+            it.memory
+                .write_u64(DATA + 8, 0x0102_0304_0506_0708)
+                .unwrap();
+            run(it, 0xf940_0446, unsigned_offset(3, true, 6, 8)).unwrap();
+            assert_eq!(it.registers.x[6], 0x0102_0304_0506_0708);
+        });
+    }
+
+    #[test]
+    fn load_literal_is_pc_relative_from_the_encoding() {
+        with(|it| {
+            it.memory.write_u32(TEXT + 8, 0xffff_fff0).unwrap();
+            it.memory.write_u32(TEXT + 12, 0).unwrap();
+            let ldr = Instruction::LoadStoreLiteral {
+                size: 3,
+                vector: false,
+                load: true,
+                rt: 0,
+                offset: 8,
+            };
+            run(it, 0x5800_0040, ldr).unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_fff0);
+            it.registers.pc = TEXT;
+            let ldrsw = Instruction::LoadStoreLiteral {
+                size: 2,
+                vector: false,
+                load: true,
+                rt: 1,
+                offset: 8,
+            };
+            run(it, 0x9800_0041, ldrsw).unwrap();
+            assert_eq!(it.registers.x[1], (-16i64) as u64);
+        });
+    }
+
+    #[test]
+    fn adr_and_adrp_are_pc_relative_from_the_encoding() {
+        with(|it| {
+            it.registers.pc = 0x1234;
+            let adr = Instruction::PcRelative {
+                page: false,
+                rd: 0,
+                offset: 0x10,
+            };
+            run(it, 0x1000_0080, adr).unwrap();
+            assert_eq!(it.registers.x[0], 0x1244);
+            it.registers.pc = 0x1234;
+            let adrp = Instruction::PcRelative {
+                page: true,
+                rd: 1,
+                offset: 0x2000,
+            };
+            run(it, 0x9000_0011, adrp).unwrap();
+            assert_eq!(it.registers.x[1], 0x3000);
+        });
+    }
+
+    #[test]
+    fn branch_and_link_sets_x30_to_pc_plus_4_from_the_encoding() {
+        with(|it| {
+            let bl = Instruction::Branch {
+                link: true,
+                offset: 0x100,
+            };
+            run(it, 0x9400_0040, bl).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 0x100);
+            assert_eq!(it.registers.x[30], TEXT + 4);
+        });
+    }
+
+    #[test]
+    fn conditional_branch_taken_and_not_taken_from_the_encoding() {
+        with(|it| {
+            let beq = Instruction::BranchConditional {
+                offset: 8,
+                condition: Condition::Eq,
+            };
+            it.registers.set_nzcv(false, true, false, false);
+            run(it, 0x5400_0040, beq).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 8);
+            it.registers.pc = TEXT;
+            it.registers.set_nzcv(false, false, false, false);
+            run(it, 0x5400_0040, beq).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 4);
+        });
+    }
+
+    #[test]
+    fn compare_and_test_branch_use_the_operand_width_from_the_encoding() {
+        with(|it| {
+            it.registers.x[0] = 0x2_0000_0000;
+            let cbz_w = Instruction::CompareAndBranch {
+                sf: false,
+                nonzero: false,
+                rt: 0,
+                offset: 12,
+            };
+            run(it, 0x3400_0060, cbz_w).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 12);
+            it.registers.pc = TEXT;
+            let cbz_x = Instruction::CompareAndBranch {
+                sf: true,
+                nonzero: false,
+                rt: 0,
+                offset: 12,
+            };
+            run(it, 0xb400_0060, cbz_x).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 4);
+            it.registers.pc = TEXT;
+            let cbnz_x = Instruction::CompareAndBranch {
+                sf: true,
+                nonzero: true,
+                rt: 0,
+                offset: 12,
+            };
+            run(it, 0xb500_0060, cbnz_x).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 12);
+            it.registers.pc = TEXT;
+            let tbnz = Instruction::TestAndBranch {
+                nonzero: true,
+                rt: 0,
+                bit: 33,
+                offset: 8,
+            };
+            run(it, 0xb708_0040, tbnz).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 8);
+            it.registers.pc = TEXT;
+            let tbz = Instruction::TestAndBranch {
+                nonzero: false,
+                rt: 0,
+                bit: 33,
+                offset: 8,
+            };
+            run(it, 0xb608_0040, tbz).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 4);
+        });
+    }
+
+    #[test]
+    fn ret_to_the_zero_sentinel_is_returned_and_blr_links_from_the_encoding() {
+        with(|it| {
+            it.registers.x[1] = TEXT + 0x40;
+            let blr = Instruction::BranchRegister { link: true, rn: 1 };
+            run(it, 0xd63f_0020, blr).unwrap();
+            assert_eq!(it.registers.pc, TEXT + 0x40);
+            assert_eq!(it.registers.x[30], TEXT + 4);
+            it.registers.x[30] = 0;
+            let ret = Instruction::BranchRegister {
+                link: false,
+                rn: 30,
+            };
+            assert_eq!(
+                run(it, 0xd65f_03c0, ret),
+                Err(StopReason::Returned { pc: TEXT + 0x40 })
+            );
+        });
+    }
+
+    #[test]
+    fn svc_dispatches_x8_and_applies_the_outcome_from_the_syscall_handler() {
+        with(|it| {
+            it.registers.x[8] = 93;
+            let svc = Instruction::Exception {
+                op: ExceptionOp::Svc,
+                imm16: 0,
+            };
+            run(it, 0xd400_0001, svc).unwrap();
+            assert_eq!(it.registers.x[0], u64::MAX);
+            assert_eq!(it.registers.pc, TEXT + 4);
+        });
+        let mut memory = space();
+        let mut syscalls = StoppingSyscalls {
+            numbers: Vec::new(),
+        };
+        let mut it = Interpreter::new(Registers::new(), &mut memory, &mut syscalls, 8);
+        it.registers.pc = TEXT;
+        it.registers.x[8] = 64;
+        let svc = Instruction::Exception {
+            op: ExceptionOp::Svc,
+            imm16: 0,
+        };
+        assert_eq!(
+            run(&mut it, 0xd400_0001, svc),
+            Err(StopReason::Syscall {
+                pc: TEXT,
+                number: 64
+            })
+        );
+        drop(it);
+        assert_eq!(syscalls.numbers, vec![64]);
+    }
+
+    #[test]
+    fn memory_fault_becomes_a_fault_stop_without_writeback_from_the_address_space() {
+        with(|it| {
+            it.registers.x[1] = 0x50000;
+            let ldr = Instruction::LoadStoreUnscaled {
+                size: 3,
+                vector: false,
+                load: true,
+                rt: 0,
+                rn: 1,
+                offset: 8,
+                mode: IndexMode::PostIndex,
+            };
+            assert_eq!(
+                run(it, 0xf840_8420, ldr),
+                Err(StopReason::Fault {
+                    pc: TEXT,
+                    fault: Fault::Unmapped {
+                        address: 0x50000,
+                        size: 8
+                    }
+                })
+            );
+            assert_eq!(it.registers.x[1], 0x50000);
+            assert_eq!(it.registers.pc, TEXT);
+        });
+    }
+
+    #[test]
+    fn word_forms_zero_the_upper_half_from_the_arm_pseudocode() {
+        with(|it| {
+            it.registers.x[1] = u64::MAX;
+            let add = Instruction::AddSubImmediate {
+                sf: false,
+                sub: false,
+                set_flags: false,
+                rd: 0,
+                rn: 1,
+                imm: 2,
+                shift12: false,
+            };
+            run(it, 0x1100_0820, add).unwrap();
+            assert_eq!(it.registers.x[0], 1);
+            let orr = Instruction::LogicalShifted {
+                sf: false,
+                op: LogicalOp::Orr,
+                negate: false,
+                set_flags: false,
+                rd: 2,
+                rn: 31,
+                rm: 1,
+                shift: Shift::Lsl,
+                amount: 0,
+            };
+            run(it, 0x2a01_03e2, orr).unwrap();
+            assert_eq!(it.registers.x[2], 0xffff_ffff);
+        });
+    }
+
+    #[test]
+    fn register_31_is_zero_or_sp_by_form_from_the_arm_pseudocode() {
+        with(|it| {
+            it.registers.sp = 0x8800;
+            it.registers.x[1] = 7;
+            let add_shifted = Instruction::AddSubShifted {
+                sf: true,
+                sub: false,
+                set_flags: false,
+                rd: 0,
+                rn: 31,
+                rm: 1,
+                shift: Shift::Lsl,
+                amount: 0,
+            };
+            run(it, 0x8b01_03e0, add_shifted).unwrap();
+            assert_eq!(it.registers.x[0], 7);
+            let mov_sp = Instruction::AddSubImmediate {
+                sf: true,
+                sub: false,
+                set_flags: false,
+                rd: 0,
+                rn: 31,
+                imm: 0,
+                shift12: false,
+            };
+            run(it, 0x9100_03e0, mov_sp).unwrap();
+            assert_eq!(it.registers.x[0], 0x8800);
+            let cmn = Instruction::AddSubImmediate {
+                sf: true,
+                sub: false,
+                set_flags: true,
+                rd: 31,
+                rn: 1,
+                imm: 1,
+                shift12: false,
+            };
+            run(it, 0xb100_043f, cmn).unwrap();
+            assert_eq!(it.registers.sp, 0x8800);
+            it.memory.write_u64(0x8800, u64::MAX).unwrap();
+            let str_zr = Instruction::LoadStoreUnsignedOffset {
+                size: 3,
+                vector: false,
+                load: false,
+                rt: 31,
+                rn: 31,
+                offset: 0,
+            };
+            run(it, 0xf900_03ff, str_zr).unwrap();
+            assert_eq!(it.memory.read_u64(0x8800), Ok(0));
+        });
+    }
+
+    #[test]
+    fn tpidr_el0_round_trips_and_unknown_registers_are_left_alone_from_the_encoding() {
+        with(|it| {
+            it.registers.x[1] = 0x7000_1234;
+            let msr = Instruction::SystemRegister {
+                load: false,
+                rt: 1,
+                op0: 3,
+                op1: 3,
+                crn: 13,
+                crm: 0,
+                op2: 2,
+            };
+            run(it, 0xd51b_d041, msr).unwrap();
+            assert_eq!(it.thread_pointer, 0x7000_1234);
+            let mrs = Instruction::SystemRegister {
+                load: true,
+                rt: 0,
+                op0: 3,
+                op1: 3,
+                crn: 13,
+                crm: 0,
+                op2: 2,
+            };
+            run(it, 0xd53b_d040, mrs).unwrap();
+            assert_eq!(it.registers.x[0], 0x7000_1234);
+            it.registers.x[5] = 99;
+            let cntvct = Instruction::SystemRegister {
+                load: true,
+                rt: 5,
+                op0: 3,
+                op1: 3,
+                crn: 14,
+                crm: 0,
+                op2: 2,
+            };
+            run(it, 0xd53b_e045, cntvct).unwrap();
+            assert_eq!(it.registers.x[5], 99);
+            let pc = it.registers.pc;
+            run(it, 0xd503_201f, Instruction::System { op: SystemOp::Nop }).unwrap();
+            assert_eq!(it.registers.pc, pc + 4);
+        });
+        assert!(crate::missing::recorded_entries()
+            .iter()
+            .any(|entry| entry.primitive == "AArch64 system register"));
+    }
+
+    #[test]
+    fn simd_and_brk_stop_as_unsupported_from_the_missing_primitive_policy() {
+        with(|it| {
+            let vector = Instruction::LoadStoreUnsignedOffset {
+                size: 3,
+                vector: true,
+                load: true,
+                rt: 0,
+                rn: 1,
+                offset: 0,
+            };
+            assert_eq!(
+                run(it, 0xfd40_0020, vector),
+                Err(StopReason::UnsupportedInstruction {
+                    pc: TEXT,
+                    word: 0xfd40_0020
+                })
+            );
+            let brk = Instruction::Exception {
+                op: ExceptionOp::Brk,
+                imm16: 0,
+            };
+            assert_eq!(
+                run(it, 0xd420_0000, brk),
+                Err(StopReason::UnsupportedInstruction {
+                    pc: TEXT,
+                    word: 0xd420_0000
+                })
+            );
+        });
+        let primitives: Vec<String> = crate::missing::recorded_entries()
+            .into_iter()
+            .map(|entry| entry.primitive)
+            .collect();
+        assert!(primitives.iter().any(|name| name == "AArch64 BRK"));
+        assert!(primitives
+            .iter()
+            .any(|name| name == "AArch64 SIMD load/store"));
+    }
+
+    #[test]
+    fn division_extract_and_count_from_the_arm_pseudocode() {
+        with(|it| {
+            it.registers.x[1] = 10;
+            it.registers.x[2] = 0;
+            let udiv = Instruction::TwoSource {
+                sf: true,
+                op: TwoSourceOp::Udiv,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0, udiv).unwrap();
+            assert_eq!(it.registers.x[0], 0);
+            it.registers.x[1] = 0x8000_0000;
+            it.registers.x[2] = 0xffff_ffff;
+            let sdiv = Instruction::TwoSource {
+                sf: false,
+                op: TwoSourceOp::Sdiv,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+            };
+            run(it, 0, sdiv).unwrap();
+            assert_eq!(it.registers.x[0], 0x8000_0000);
+            it.registers.x[1] = 0x1122_3344_5566_7788;
+            it.registers.x[2] = 0x99aa_bbcc_ddee_ff00;
+            let extr = Instruction::Extract {
+                sf: true,
+                rd: 0,
+                rn: 1,
+                rm: 2,
+                lsb: 8,
+            };
+            run(it, 0, extr).unwrap();
+            assert_eq!(it.registers.x[0], 0x8899_aabb_ccdd_eeff);
+            it.registers.x[1] = 0x0000_ffff;
+            let clz = Instruction::OneSource {
+                sf: false,
+                op: OneSourceOp::Clz,
+                rd: 0,
+                rn: 1,
+            };
+            run(it, 0, clz).unwrap();
+            assert_eq!(it.registers.x[0], 16);
+            it.registers.x[1] = 0;
+            let cls = Instruction::OneSource {
+                sf: true,
+                op: OneSourceOp::Cls,
+                rd: 0,
+                rn: 1,
+            };
+            run(it, 0, cls).unwrap();
+            assert_eq!(it.registers.x[0], 63);
+        });
+    }
+
+    #[test]
+    fn step_reports_an_undecoded_word_from_the_decoder_contract() {
+        with(|it| {
+            it.memory.write_u32(TEXT, 0).unwrap();
+            assert_eq!(
+                it.step(),
+                Some(StopReason::UnsupportedInstruction { pc: TEXT, word: 0 })
+            );
+        });
+        assert!(crate::missing::recorded_entries()
+            .iter()
+            .any(|entry| entry.primitive == "AArch64 instruction"));
+    }
+
+    #[test]
+    fn step_from_an_unmapped_pc_is_a_fault_from_the_address_space() {
+        with(|it| {
+            it.registers.pc = 0x40_0000;
+            assert_eq!(
+                it.step(),
+                Some(StopReason::Fault {
+                    pc: 0x40_0000,
+                    fault: Fault::Unmapped {
+                        address: 0x40_0000,
+                        size: 4
+                    }
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn run_with_no_budget_stops_immediately_from_the_budget_contract() {
+        let mut memory = space();
+        let mut syscalls = RecordingSyscalls::default();
+        let mut it = Interpreter::new(Registers::new(), &mut memory, &mut syscalls, 0);
+        it.registers.pc = TEXT;
+        assert_eq!(it.run(), StopReason::BudgetExhausted { pc: TEXT });
+    }
+
+    #[test]
+    fn call_loads_arguments_and_the_zero_sentinel_from_the_aapcs64_contract() {
+        with(|it| {
+            it.registers.x[30] = 0xdead;
+            let result = it.call(TEXT, &[1, 2, 3]);
+            assert_eq!(
+                result,
+                Err(StopReason::UnsupportedInstruction { pc: TEXT, word: 0 })
+            );
+            assert_eq!(&it.registers.x[0..3], &[1, 2, 3]);
+            assert_eq!(it.registers.x[30], 0);
+        });
+    }
+}

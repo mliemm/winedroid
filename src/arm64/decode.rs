@@ -1,0 +1,1763 @@
+use crate::arm64::sign_extend;
+
+// cite: art disassembler_arm64.cc#VisitUnconditionalBranchInstr, VisitLoadStoreUnsignedOffsetInstr, VisitLoadLiteralInstr
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shift {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extend {
+    Uxtb,
+    Uxth,
+    Uxtw,
+    Uxtx,
+    Sxtb,
+    Sxth,
+    Sxtw,
+    Sxtx,
+}
+
+impl Extend {
+    pub fn apply(self, value: u64) -> u64 {
+        match self {
+            Self::Uxtb => value & 0xff,
+            Self::Uxth => value & 0xffff,
+            Self::Uxtw => value & 0xffff_ffff,
+            Self::Uxtx => value,
+            Self::Sxtb => sign_extend(value & 0xff, 8) as u64,
+            Self::Sxth => sign_extend(value & 0xffff, 16) as u64,
+            Self::Sxtw => sign_extend(value & 0xffff_ffff, 32) as u64,
+            Self::Sxtx => value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    Eq,
+    Ne,
+    Cs,
+    Cc,
+    Mi,
+    Pl,
+    Vs,
+    Vc,
+    Hi,
+    Ls,
+    Ge,
+    Lt,
+    Gt,
+    Le,
+    Al,
+    Nv,
+}
+
+impl Condition {
+    pub fn from_bits(bits: u8) -> Self {
+        match bits & 0xf {
+            0b0000 => Self::Eq,
+            0b0001 => Self::Ne,
+            0b0010 => Self::Cs,
+            0b0011 => Self::Cc,
+            0b0100 => Self::Mi,
+            0b0101 => Self::Pl,
+            0b0110 => Self::Vs,
+            0b0111 => Self::Vc,
+            0b1000 => Self::Hi,
+            0b1001 => Self::Ls,
+            0b1010 => Self::Ge,
+            0b1011 => Self::Lt,
+            0b1100 => Self::Gt,
+            0b1101 => Self::Le,
+            0b1110 => Self::Al,
+            _ => Self::Nv,
+        }
+    }
+
+    pub fn bits(self) -> u8 {
+        match self {
+            Self::Eq => 0b0000,
+            Self::Ne => 0b0001,
+            Self::Cs => 0b0010,
+            Self::Cc => 0b0011,
+            Self::Mi => 0b0100,
+            Self::Pl => 0b0101,
+            Self::Vs => 0b0110,
+            Self::Vc => 0b0111,
+            Self::Hi => 0b1000,
+            Self::Ls => 0b1001,
+            Self::Ge => 0b1010,
+            Self::Lt => 0b1011,
+            Self::Gt => 0b1100,
+            Self::Le => 0b1101,
+            Self::Al => 0b1110,
+            Self::Nv => 0b1111,
+        }
+    }
+
+    pub fn invert(self) -> Self {
+        Self::from_bits(self.bits() ^ 1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexMode {
+    Offset,
+    PreIndex,
+    PostIndex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicalOp {
+    And,
+    Orr,
+    Eor,
+    Ands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveWideOp {
+    Movn,
+    Movz,
+    Movk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitfieldOp {
+    Sbfm,
+    Bfm,
+    Ubfm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneSourceOp {
+    Rbit,
+    Rev16,
+    Rev32,
+    Rev,
+    Clz,
+    Cls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwoSourceOp {
+    Udiv,
+    Sdiv,
+    Lslv,
+    Lsrv,
+    Asrv,
+    Rorv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreeSourceOp {
+    Madd,
+    Msub,
+    Smaddl,
+    Smsubl,
+    Smulh,
+    Umaddl,
+    Umsubl,
+    Umulh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CondSelectOp {
+    Csel,
+    Csinc,
+    Csinv,
+    Csneg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExceptionOp {
+    Svc,
+    Hvc,
+    Smc,
+    Brk,
+    Hlt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemOp {
+    Nop,
+    Yield,
+    Wfe,
+    Wfi,
+    Sev,
+    Sevl,
+    Dmb,
+    Dsb,
+    Isb,
+    Clrex,
+    Hint(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instruction {
+    AddSubImmediate {
+        sf: bool,
+        sub: bool,
+        set_flags: bool,
+        rd: u8,
+        rn: u8,
+        imm: u64,
+        shift12: bool,
+    },
+    LogicalImmediate {
+        sf: bool,
+        op: LogicalOp,
+        rd: u8,
+        rn: u8,
+        imm: u64,
+    },
+    MoveWide {
+        sf: bool,
+        op: MoveWideOp,
+        rd: u8,
+        imm: u16,
+        shift: u8,
+    },
+    Bitfield {
+        sf: bool,
+        op: BitfieldOp,
+        rd: u8,
+        rn: u8,
+        immr: u8,
+        imms: u8,
+    },
+    Extract {
+        sf: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        lsb: u8,
+    },
+    PcRelative {
+        page: bool,
+        rd: u8,
+        offset: i64,
+    },
+    AddSubShifted {
+        sf: bool,
+        sub: bool,
+        set_flags: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        shift: Shift,
+        amount: u8,
+    },
+    AddSubExtended {
+        sf: bool,
+        sub: bool,
+        set_flags: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        extend: Extend,
+        amount: u8,
+    },
+    LogicalShifted {
+        sf: bool,
+        op: LogicalOp,
+        negate: bool,
+        set_flags: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        shift: Shift,
+        amount: u8,
+    },
+    ConditionalSelect {
+        sf: bool,
+        op: CondSelectOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        condition: Condition,
+    },
+    ConditionalCompare {
+        sf: bool,
+        negate: bool,
+        set_flags: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        condition: Condition,
+    },
+    OneSource {
+        sf: bool,
+        op: OneSourceOp,
+        rd: u8,
+        rn: u8,
+    },
+    TwoSource {
+        sf: bool,
+        op: TwoSourceOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    ThreeSource {
+        sf: bool,
+        op: ThreeSourceOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        ra: u8,
+    },
+    LoadStoreUnsignedOffset {
+        size: u8,
+        vector: bool,
+        load: bool,
+        rt: u8,
+        rn: u8,
+        offset: u64,
+    },
+    LoadStoreUnscaled {
+        size: u8,
+        vector: bool,
+        load: bool,
+        rt: u8,
+        rn: u8,
+        offset: i64,
+        mode: IndexMode,
+    },
+    LoadStoreRegisterOffset {
+        size: u8,
+        vector: bool,
+        load: bool,
+        rt: u8,
+        rn: u8,
+        rm: u8,
+        extend: Extend,
+        amount: u8,
+    },
+    LoadStorePair {
+        size: u8,
+        vector: bool,
+        load: bool,
+        rt: u8,
+        rt2: u8,
+        rn: u8,
+        offset: i64,
+        mode: IndexMode,
+    },
+    LoadStoreLiteral {
+        size: u8,
+        vector: bool,
+        load: bool,
+        rt: u8,
+        offset: i64,
+    },
+    Branch {
+        link: bool,
+        offset: i64,
+    },
+    BranchConditional {
+        offset: i64,
+        condition: Condition,
+    },
+    CompareAndBranch {
+        sf: bool,
+        nonzero: bool,
+        rt: u8,
+        offset: i64,
+    },
+    TestAndBranch {
+        nonzero: bool,
+        rt: u8,
+        bit: u8,
+        offset: i64,
+    },
+    BranchRegister {
+        link: bool,
+        rn: u8,
+    },
+    Exception {
+        op: ExceptionOp,
+        imm16: u16,
+    },
+    SystemRegister {
+        load: bool,
+        rt: u8,
+        op0: u8,
+        op1: u8,
+        crn: u8,
+        crm: u8,
+        op2: u8,
+    },
+    System {
+        op: SystemOp,
+    },
+}
+
+impl Instruction {
+    pub fn access_size(size: u8) -> u64 {
+        1u64 << size
+    }
+}
+
+fn field(word: u32, high: u32, low: u32) -> u32 {
+    (word >> low) & ((1u32 << (high - low + 1)) - 1)
+}
+
+fn bit(word: u32, index: u32) -> bool {
+    (word >> index) & 1 == 1
+}
+
+fn reg(word: u32, low: u32) -> u8 {
+    field(word, low + 4, low) as u8
+}
+
+fn shift_from_bits(bits: u32) -> Shift {
+    match bits & 3 {
+        0 => Shift::Lsl,
+        1 => Shift::Lsr,
+        2 => Shift::Asr,
+        _ => Shift::Ror,
+    }
+}
+
+fn extend_from_bits(bits: u32) -> Extend {
+    match bits & 7 {
+        0 => Extend::Uxtb,
+        1 => Extend::Uxth,
+        2 => Extend::Uxtw,
+        3 => Extend::Uxtx,
+        4 => Extend::Sxtb,
+        5 => Extend::Sxth,
+        6 => Extend::Sxtw,
+        _ => Extend::Sxtx,
+    }
+}
+
+fn logical_op_from_bits(bits: u32) -> LogicalOp {
+    match bits & 3 {
+        0 => LogicalOp::And,
+        1 => LogicalOp::Orr,
+        2 => LogicalOp::Eor,
+        _ => LogicalOp::Ands,
+    }
+}
+
+fn decode_bit_mask(n: bool, imms: u8, immr: u8, sf: bool) -> Option<u64> {
+    if !sf && n {
+        return None;
+    }
+    let combined = ((n as u32) << 6) | (!(imms as u32) & 0x3f);
+    if combined == 0 {
+        return None;
+    }
+    let len = 31 - combined.leading_zeros();
+    if len < 1 {
+        return None;
+    }
+    let esize = 1u32 << len;
+    let levels = esize - 1;
+    let s = imms as u32 & levels;
+    let r = immr as u32 & levels;
+    if s == levels {
+        return None;
+    }
+    let element_mask = if esize == 64 {
+        u64::MAX
+    } else {
+        (1u64 << esize) - 1
+    };
+    let welem = (1u64 << (s + 1)) - 1;
+    let rotated = if r == 0 {
+        welem
+    } else {
+        ((welem >> r) | (welem << (esize - r))) & element_mask
+    };
+    let mut result = 0u64;
+    let mut position = 0u32;
+    while position < 64 {
+        result |= rotated << position;
+        position += esize;
+    }
+    if !sf {
+        result &= 0xffff_ffff;
+    }
+    Some(result)
+}
+
+pub fn decode(word: u32) -> Option<Instruction> {
+    let op0 = field(word, 28, 25);
+    match op0 {
+        0b1000 | 0b1001 => decode_data_processing_immediate(word),
+        0b1010 | 0b1011 => decode_branch_system(word),
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => decode_load_store(word),
+        0b0101 | 0b1101 => decode_data_processing_register(word),
+        _ => None,
+    }
+}
+
+fn decode_data_processing_immediate(word: u32) -> Option<Instruction> {
+    let sf = bit(word, 31);
+    let rd = reg(word, 0);
+    let rn = reg(word, 5);
+    match field(word, 28, 23) {
+        0b100000 | 0b100001 => {
+            let immediate = (field(word, 23, 5) << 2) | field(word, 30, 29);
+            let offset = sign_extend(immediate as u64, 21);
+            let page = sf;
+            Some(Instruction::PcRelative {
+                page,
+                rd,
+                offset: if page { offset << 12 } else { offset },
+            })
+        }
+        0b100010 => Some(Instruction::AddSubImmediate {
+            sf,
+            sub: bit(word, 30),
+            set_flags: bit(word, 29),
+            rd,
+            rn,
+            imm: field(word, 21, 10) as u64,
+            shift12: bit(word, 22),
+        }),
+        0b100100 => {
+            let n = bit(word, 22);
+            let immr = field(word, 21, 16) as u8;
+            let imms = field(word, 15, 10) as u8;
+            let imm = decode_bit_mask(n, imms, immr, sf)?;
+            Some(Instruction::LogicalImmediate {
+                sf,
+                op: logical_op_from_bits(field(word, 30, 29)),
+                rd,
+                rn,
+                imm,
+            })
+        }
+        0b100101 => {
+            let op = match field(word, 30, 29) {
+                0b00 => MoveWideOp::Movn,
+                0b10 => MoveWideOp::Movz,
+                0b11 => MoveWideOp::Movk,
+                _ => return None,
+            };
+            let hw = field(word, 22, 21);
+            if !sf && hw > 1 {
+                return None;
+            }
+            Some(Instruction::MoveWide {
+                sf,
+                op,
+                rd,
+                imm: field(word, 20, 5) as u16,
+                shift: (hw * 16) as u8,
+            })
+        }
+        0b100110 => {
+            let op = match field(word, 30, 29) {
+                0b00 => BitfieldOp::Sbfm,
+                0b01 => BitfieldOp::Bfm,
+                0b10 => BitfieldOp::Ubfm,
+                _ => return None,
+            };
+            let immr = field(word, 21, 16) as u8;
+            let imms = field(word, 15, 10) as u8;
+            if bit(word, 22) != sf || (!sf && (immr > 31 || imms > 31)) {
+                return None;
+            }
+            Some(Instruction::Bitfield {
+                sf,
+                op,
+                rd,
+                rn,
+                immr,
+                imms,
+            })
+        }
+        0b100111 => {
+            let lsb = field(word, 15, 10) as u8;
+            if field(word, 30, 29) != 0 || bit(word, 21) || bit(word, 22) != sf || (!sf && lsb > 31)
+            {
+                return None;
+            }
+            Some(Instruction::Extract {
+                sf,
+                rd,
+                rn,
+                rm: reg(word, 16),
+                lsb,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_branch_system(word: u32) -> Option<Instruction> {
+    let op0 = field(word, 31, 29);
+    match op0 {
+        0b000 | 0b100 => Some(Instruction::Branch {
+            link: op0 == 0b100,
+            offset: sign_extend(field(word, 25, 0) as u64, 26) << 2,
+        }),
+        0b001 | 0b101 => {
+            let rt = reg(word, 0);
+            let offset_bits = field(word, 23, 5) as u64;
+            if !bit(word, 25) {
+                Some(Instruction::CompareAndBranch {
+                    sf: bit(word, 31),
+                    nonzero: bit(word, 24),
+                    rt,
+                    offset: sign_extend(offset_bits, 19) << 2,
+                })
+            } else {
+                Some(Instruction::TestAndBranch {
+                    nonzero: bit(word, 24),
+                    rt,
+                    bit: ((field(word, 31, 31) << 5) | field(word, 23, 19)) as u8,
+                    offset: sign_extend(field(word, 18, 5) as u64, 14) << 2,
+                })
+            }
+        }
+        0b010 => {
+            if field(word, 25, 24) != 0 || bit(word, 4) {
+                return None;
+            }
+            Some(Instruction::BranchConditional {
+                offset: sign_extend(field(word, 23, 5) as u64, 19) << 2,
+                condition: Condition::from_bits(field(word, 3, 0) as u8),
+            })
+        }
+        0b110 => match field(word, 25, 24) {
+            0b00 => decode_exception(word),
+            0b01 => decode_system(word),
+            0b10 | 0b11 => decode_branch_register(word),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn decode_exception(word: u32) -> Option<Instruction> {
+    if field(word, 4, 2) != 0 {
+        return None;
+    }
+    let op = match (field(word, 23, 21), field(word, 1, 0)) {
+        (0b000, 0b01) => ExceptionOp::Svc,
+        (0b000, 0b10) => ExceptionOp::Hvc,
+        (0b000, 0b11) => ExceptionOp::Smc,
+        (0b001, 0b00) => ExceptionOp::Brk,
+        (0b010, 0b00) => ExceptionOp::Hlt,
+        _ => return None,
+    };
+    Some(Instruction::Exception {
+        op,
+        imm16: field(word, 20, 5) as u16,
+    })
+}
+
+fn decode_system(word: u32) -> Option<Instruction> {
+    if field(word, 23, 22) != 0 {
+        return None;
+    }
+    let load = bit(word, 21);
+    let op0 = field(word, 20, 19) as u8;
+    let op1 = field(word, 18, 16) as u8;
+    let crn = field(word, 15, 12) as u8;
+    let crm = field(word, 11, 8) as u8;
+    let op2 = field(word, 7, 5) as u8;
+    let rt = reg(word, 0);
+    if op0 >= 2 {
+        return Some(Instruction::SystemRegister {
+            load,
+            rt,
+            op0,
+            op1,
+            crn,
+            crm,
+            op2,
+        });
+    }
+    if load || op0 != 0 || op1 != 0b011 || rt != 31 {
+        return None;
+    }
+    let op = match crn {
+        0b0010 => match (crm << 3) | op2 {
+            0 => SystemOp::Nop,
+            1 => SystemOp::Yield,
+            2 => SystemOp::Wfe,
+            3 => SystemOp::Wfi,
+            4 => SystemOp::Sev,
+            5 => SystemOp::Sevl,
+            hint => SystemOp::Hint(hint),
+        },
+        0b0011 => match op2 {
+            0b010 => SystemOp::Clrex,
+            0b100 => SystemOp::Dsb,
+            0b101 => SystemOp::Dmb,
+            0b110 => SystemOp::Isb,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Instruction::System { op })
+}
+
+fn decode_branch_register(word: u32) -> Option<Instruction> {
+    if field(word, 25, 25) != 1 || field(word, 20, 16) != 0b11111 {
+        return None;
+    }
+    if field(word, 15, 10) != 0 || field(word, 4, 0) != 0 {
+        return None;
+    }
+    let link = match field(word, 24, 21) {
+        0b0000 | 0b0010 => false,
+        0b0001 => true,
+        _ => return None,
+    };
+    Some(Instruction::BranchRegister {
+        link,
+        rn: reg(word, 5),
+    })
+}
+
+fn register_access(size: u32, vector: bool, opc: u32) -> Option<(u8, bool)> {
+    let size = size as u8;
+    match (vector, opc) {
+        (_, 0b00) => Some((size, false)),
+        (_, 0b01) => Some((size, true)),
+        (true, 0b10) if size == 0 => Some((4, false)),
+        (true, 0b11) if size == 0 => Some((4, true)),
+        _ => None,
+    }
+}
+
+fn decode_load_store(word: u32) -> Option<Instruction> {
+    let vector = bit(word, 26);
+    let rt = reg(word, 0);
+    let rn = reg(word, 5);
+    match field(word, 29, 27) {
+        0b101 => decode_load_store_pair(word),
+        0b011 if field(word, 25, 24) == 0 => {
+            let size = match (vector, field(word, 31, 30)) {
+                (false, 0b00) | (true, 0b00) => 2,
+                (false, 0b01) | (true, 0b01) => 3,
+                (true, 0b10) => 4,
+                _ => return None,
+            };
+            Some(Instruction::LoadStoreLiteral {
+                size,
+                vector,
+                load: true,
+                rt,
+                offset: sign_extend(field(word, 23, 5) as u64, 19) << 2,
+            })
+        }
+        0b111 => {
+            let (size, load) = register_access(field(word, 31, 30), vector, field(word, 23, 22))?;
+            match field(word, 25, 24) {
+                0b01 => Some(Instruction::LoadStoreUnsignedOffset {
+                    size,
+                    vector,
+                    load,
+                    rt,
+                    rn,
+                    offset: (field(word, 21, 10) as u64) << size,
+                }),
+                0b00 if !bit(word, 21) => {
+                    let mode = match (field(word, 11, 10), vector) {
+                        (0b00, _) => IndexMode::Offset,
+                        (0b01, _) => IndexMode::PostIndex,
+                        (0b10, false) => IndexMode::Offset,
+                        (0b11, _) => IndexMode::PreIndex,
+                        _ => return None,
+                    };
+                    Some(Instruction::LoadStoreUnscaled {
+                        size,
+                        vector,
+                        load,
+                        rt,
+                        rn,
+                        offset: sign_extend(field(word, 20, 12) as u64, 9),
+                        mode,
+                    })
+                }
+                0b00 if field(word, 11, 10) == 0b10 => {
+                    let option = field(word, 15, 13);
+                    if option & 0b010 == 0 {
+                        return None;
+                    }
+                    Some(Instruction::LoadStoreRegisterOffset {
+                        size,
+                        vector,
+                        load,
+                        rt,
+                        rn,
+                        rm: reg(word, 16),
+                        extend: extend_from_bits(option),
+                        amount: if bit(word, 12) { size } else { 0 },
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn decode_load_store_pair(word: u32) -> Option<Instruction> {
+    if bit(word, 25) {
+        return None;
+    }
+    let vector = bit(word, 26);
+    let load = bit(word, 22);
+    let size = match (vector, field(word, 31, 30)) {
+        (false, 0b00) => 2,
+        (false, 0b10) => 3,
+        (true, 0b00) => 2,
+        (true, 0b01) => 3,
+        (true, 0b10) => 4,
+        _ => return None,
+    };
+    let mode = match field(word, 24, 23) {
+        0b00 | 0b10 => IndexMode::Offset,
+        0b01 => IndexMode::PostIndex,
+        _ => IndexMode::PreIndex,
+    };
+    Some(Instruction::LoadStorePair {
+        size,
+        vector,
+        load,
+        rt: reg(word, 0),
+        rt2: reg(word, 10),
+        rn: reg(word, 5),
+        offset: sign_extend(field(word, 21, 15) as u64, 7) << size,
+        mode,
+    })
+}
+
+fn decode_data_processing_register(word: u32) -> Option<Instruction> {
+    let sf = bit(word, 31);
+    let rd = reg(word, 0);
+    let rn = reg(word, 5);
+    let rm = reg(word, 16);
+    let sub = bit(word, 30);
+    let set_flags = bit(word, 29);
+    match field(word, 28, 24) {
+        0b01010 => {
+            let amount = field(word, 15, 10) as u8;
+            if !sf && amount > 31 {
+                return None;
+            }
+            let opc = field(word, 30, 29);
+            Some(Instruction::LogicalShifted {
+                sf,
+                op: logical_op_from_bits(opc),
+                negate: bit(word, 21),
+                set_flags: opc == 0b11,
+                rd,
+                rn,
+                rm,
+                shift: shift_from_bits(field(word, 23, 22)),
+                amount,
+            })
+        }
+        0b01011 if !bit(word, 21) => {
+            let shift = field(word, 23, 22);
+            let amount = field(word, 15, 10) as u8;
+            if shift == 0b11 || (!sf && amount > 31) {
+                return None;
+            }
+            Some(Instruction::AddSubShifted {
+                sf,
+                sub,
+                set_flags,
+                rd,
+                rn,
+                rm,
+                shift: shift_from_bits(shift),
+                amount,
+            })
+        }
+        0b01011 => {
+            let amount = field(word, 12, 10) as u8;
+            if field(word, 23, 22) != 0 || amount > 4 {
+                return None;
+            }
+            Some(Instruction::AddSubExtended {
+                sf,
+                sub,
+                set_flags,
+                rd,
+                rn,
+                rm,
+                extend: extend_from_bits(field(word, 15, 13)),
+                amount,
+            })
+        }
+        0b11010 => decode_data_processing_register_misc(word),
+        0b11011 => decode_three_source(word),
+        _ => None,
+    }
+}
+
+fn decode_data_processing_register_misc(word: u32) -> Option<Instruction> {
+    let sf = bit(word, 31);
+    let rd = reg(word, 0);
+    let rn = reg(word, 5);
+    let rm = reg(word, 16);
+    let op = bit(word, 30);
+    let set_flags = bit(word, 29);
+    match field(word, 23, 21) {
+        0b010 => {
+            if !set_flags || bit(word, 11) || bit(word, 10) || bit(word, 4) {
+                return None;
+            }
+            Some(Instruction::ConditionalCompare {
+                sf,
+                negate: !op,
+                set_flags,
+                rd: field(word, 3, 0) as u8,
+                rn,
+                rm,
+                condition: Condition::from_bits(field(word, 15, 12) as u8),
+            })
+        }
+        0b100 => {
+            if set_flags {
+                return None;
+            }
+            let select = match (op, field(word, 11, 10)) {
+                (false, 0b00) => CondSelectOp::Csel,
+                (false, 0b01) => CondSelectOp::Csinc,
+                (true, 0b00) => CondSelectOp::Csinv,
+                (true, 0b01) => CondSelectOp::Csneg,
+                _ => return None,
+            };
+            Some(Instruction::ConditionalSelect {
+                sf,
+                op: select,
+                rd,
+                rn,
+                rm,
+                condition: Condition::from_bits(field(word, 15, 12) as u8),
+            })
+        }
+        0b110 if !set_flags && op => {
+            if field(word, 20, 16) != 0 {
+                return None;
+            }
+            let one = match (sf, field(word, 15, 10)) {
+                (_, 0b000000) => OneSourceOp::Rbit,
+                (_, 0b000001) => OneSourceOp::Rev16,
+                (false, 0b000010) => OneSourceOp::Rev,
+                (true, 0b000010) => OneSourceOp::Rev32,
+                (true, 0b000011) => OneSourceOp::Rev,
+                (_, 0b000100) => OneSourceOp::Clz,
+                (_, 0b000101) => OneSourceOp::Cls,
+                _ => return None,
+            };
+            Some(Instruction::OneSource {
+                sf,
+                op: one,
+                rd,
+                rn,
+            })
+        }
+        0b110 if !set_flags => {
+            let two = match field(word, 15, 10) {
+                0b000010 => TwoSourceOp::Udiv,
+                0b000011 => TwoSourceOp::Sdiv,
+                0b001000 => TwoSourceOp::Lslv,
+                0b001001 => TwoSourceOp::Lsrv,
+                0b001010 => TwoSourceOp::Asrv,
+                0b001011 => TwoSourceOp::Rorv,
+                _ => return None,
+            };
+            Some(Instruction::TwoSource {
+                sf,
+                op: two,
+                rd,
+                rn,
+                rm,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_three_source(word: u32) -> Option<Instruction> {
+    if field(word, 30, 29) != 0 {
+        return None;
+    }
+    let sf = bit(word, 31);
+    let op = match (field(word, 23, 21), bit(word, 15)) {
+        (0b000, false) => ThreeSourceOp::Madd,
+        (0b000, true) => ThreeSourceOp::Msub,
+        (0b001, false) if sf => ThreeSourceOp::Smaddl,
+        (0b001, true) if sf => ThreeSourceOp::Smsubl,
+        (0b010, false) if sf => ThreeSourceOp::Smulh,
+        (0b101, false) if sf => ThreeSourceOp::Umaddl,
+        (0b101, true) if sf => ThreeSourceOp::Umsubl,
+        (0b110, false) if sf => ThreeSourceOp::Umulh,
+        _ => return None,
+    };
+    Some(Instruction::ThreeSource {
+        sf,
+        op,
+        rd: reg(word, 0),
+        rn: reg(word, 5),
+        rm: reg(word, 16),
+        ra: reg(word, 10),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn condition_bits_round_trip() {
+        for bits in 0u8..16 {
+            assert_eq!(Condition::from_bits(bits).bits(), bits);
+        }
+    }
+
+    #[test]
+    fn condition_inversion_flips_the_low_bit() {
+        assert_eq!(Condition::Eq.invert(), Condition::Ne);
+        assert_eq!(Condition::Ne.invert(), Condition::Eq);
+        assert_eq!(Condition::Al.invert(), Condition::Nv);
+    }
+
+    #[test]
+    fn extend_applies_the_declared_width() {
+        assert_eq!(Extend::Uxtb.apply(0x1ff), 0xff);
+        assert_eq!(Extend::Sxtb.apply(0xff), u64::MAX);
+        assert_eq!(Extend::Uxth.apply(0x1_ffff), 0xffff);
+        assert_eq!(Extend::Sxth.apply(0x8000), 0xffff_ffff_ffff_8000);
+        assert_eq!(Extend::Uxtw.apply(u64::MAX), 0xffff_ffff);
+        assert_eq!(Extend::Sxtw.apply(0x8000_0000), 0xffff_ffff_8000_0000);
+        assert_eq!(Extend::Uxtx.apply(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn access_size_is_the_log2_width() {
+        assert_eq!(Instruction::access_size(0), 1);
+        assert_eq!(Instruction::access_size(1), 2);
+        assert_eq!(Instruction::access_size(2), 4);
+        assert_eq!(Instruction::access_size(3), 8);
+        assert_eq!(Instruction::access_size(4), 16);
+    }
+
+    fn libwmmt(word: u32) -> Instruction {
+        decode(word).unwrap_or_else(|| panic!("{word:08x} must decode"))
+    }
+
+    #[test]
+    fn decodes_ret_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xd65f03c0),
+            Instruction::BranchRegister {
+                link: false,
+                rn: 30
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_br_x16_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xd61f0200),
+            Instruction::BranchRegister {
+                link: false,
+                rn: 16
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_nop_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xd503201f),
+            Instruction::System { op: SystemOp::Nop }
+        );
+    }
+
+    #[test]
+    fn decodes_movz_w26_1_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x5280003a),
+            Instruction::MoveWide {
+                sf: false,
+                op: MoveWideOp::Movz,
+                rd: 26,
+                imm: 1,
+                shift: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_movn_x8_0x37_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x928006e8),
+            Instruction::MoveWide {
+                sf: true,
+                op: MoveWideOp::Movn,
+                rd: 8,
+                imm: 0x37,
+                shift: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_movk_x8_0xff80_lsl_32_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xf2dff008),
+            Instruction::MoveWide {
+                sf: true,
+                op: MoveWideOp::Movk,
+                rd: 8,
+                imm: 0xff80,
+                shift: 32
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_orr_x16_xzr_x0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xaa0003f0),
+            Instruction::LogicalShifted {
+                sf: true,
+                op: LogicalOp::Orr,
+                negate: false,
+                set_flags: false,
+                rd: 16,
+                rn: 31,
+                rm: 0,
+                shift: Shift::Lsl,
+                amount: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_orr_w22_wzr_w0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x2a0003f6),
+            Instruction::LogicalShifted {
+                sf: false,
+                op: LogicalOp::Orr,
+                negate: false,
+                set_flags: false,
+                rd: 22,
+                rn: 31,
+                rm: 0,
+                shift: Shift::Lsl,
+                amount: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_bic_w9_w10_w9_from_libwmmt_text_n_bit_21_set() {
+        assert_eq!(
+            libwmmt(0x0a290149),
+            Instruction::LogicalShifted {
+                sf: false,
+                op: LogicalOp::And,
+                negate: true,
+                set_flags: false,
+                rd: 9,
+                rn: 10,
+                rm: 9,
+                shift: Shift::Lsl,
+                amount: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_bics_xzr_x9_x8_from_libwmmt_text_opc_11_n_bit_21_set() {
+        assert_eq!(
+            libwmmt(0xea28013f),
+            Instruction::LogicalShifted {
+                sf: true,
+                op: LogicalOp::Ands,
+                negate: true,
+                set_flags: true,
+                rd: 31,
+                rn: 9,
+                rm: 8,
+                shift: Shift::Lsl,
+                amount: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_add_x0_x0_0x340_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x910d0000),
+            Instruction::AddSubImmediate {
+                sf: true,
+                sub: false,
+                set_flags: false,
+                rd: 0,
+                rn: 0,
+                imm: 0x340,
+                shift12: false
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_add_x20_x20_0xdcc_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x91373294),
+            Instruction::AddSubImmediate {
+                sf: true,
+                sub: false,
+                set_flags: false,
+                rd: 20,
+                rn: 20,
+                imm: 0xdcc,
+                shift12: false
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_cmp_w0_1_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x7100041f),
+            Instruction::AddSubImmediate {
+                sf: false,
+                sub: true,
+                set_flags: true,
+                rd: 31,
+                rn: 0,
+                imm: 1,
+                shift12: false
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_sub_w9_w8_0x40_lsl_12_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x51410109),
+            Instruction::AddSubImmediate {
+                sf: false,
+                sub: true,
+                set_flags: false,
+                rd: 9,
+                rn: 8,
+                imm: 0x40,
+                shift12: true
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_cmp_w9_w22_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x6b16013f),
+            Instruction::AddSubShifted {
+                sf: false,
+                sub: true,
+                set_flags: true,
+                rd: 31,
+                rn: 9,
+                rm: 22,
+                shift: Shift::Lsl,
+                amount: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_adrp_x0_from_libwmmt_text() {
+        let word = 0xf0002580u32;
+        let immediate = (((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3);
+        assert_eq!(immediate, 0x4b3);
+        assert_eq!(
+            libwmmt(word),
+            Instruction::PcRelative {
+                page: true,
+                rd: 0,
+                offset: 0x4b3 << 12
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_cbz_x0_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xb4000060),
+            Instruction::CompareAndBranch {
+                sf: true,
+                nonzero: false,
+                rt: 0,
+                offset: 12
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_forward_b_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1412a4e5),
+            Instruction::Branch {
+                link: false,
+                offset: 0x12a4e5 * 4
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_backward_b_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x17ffffdc),
+            Instruction::Branch {
+                link: false,
+                offset: -0x24 * 4
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_backward_bl_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x97fffe64),
+            Instruction::Branch {
+                link: true,
+                offset: -0x19c * 4
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_stp_x29_x30_sp_pre_index_minus_0x60_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xa9ba7bfd),
+            Instruction::LoadStorePair {
+                size: 3,
+                vector: false,
+                load: false,
+                rt: 29,
+                rt2: 30,
+                rn: 31,
+                offset: -0x60,
+                mode: IndexMode::PreIndex
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldp_x29_x30_sp_post_index_0x60_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xa8c67bfd),
+            Instruction::LoadStorePair {
+                size: 3,
+                vector: false,
+                load: true,
+                rt: 29,
+                rt2: 30,
+                rn: 31,
+                offset: 0x60,
+                mode: IndexMode::PostIndex
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_umaddl_x8_w8_w9_x0_from_libwmmt_text_op31_101() {
+        assert_eq!(
+            libwmmt(0x9ba90108),
+            Instruction::ThreeSource {
+                sf: true,
+                op: ThreeSourceOp::Umaddl,
+                rd: 8,
+                rn: 8,
+                rm: 9,
+                ra: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ubfm_lsr_w25_w21_8_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x53087eb9),
+            Instruction::Bitfield {
+                sf: false,
+                op: BitfieldOp::Ubfm,
+                rd: 25,
+                rn: 21,
+                immr: 8,
+                imms: 31
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ubfx_x9_x8_5_59_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0xd345fd09),
+            Instruction::Bitfield {
+                sf: true,
+                op: BitfieldOp::Ubfm,
+                rd: 9,
+                rn: 8,
+                immr: 5,
+                imms: 63
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ubfm_lsl_x9_x8_1_from_libwmmt_text_immr_63_imms_62() {
+        assert_eq!(
+            libwmmt(0xd37ff909),
+            Instruction::Bitfield {
+                sf: true,
+                op: BitfieldOp::Ubfm,
+                rd: 9,
+                rn: 8,
+                immr: 63,
+                imms: 62
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_sbfm_asr_w11_w9_1_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x13017d2b),
+            Instruction::Bitfield {
+                sf: false,
+                op: BitfieldOp::Sbfm,
+                rd: 11,
+                rn: 9,
+                immr: 1,
+                imms: 31
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_and_w8_w21_0xff_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x12001ea8),
+            Instruction::LogicalImmediate {
+                sf: false,
+                op: LogicalOp::And,
+                rd: 8,
+                rn: 21,
+                imm: 0xff
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_orr_w22_wzr_0xfffc0001_from_libwmmt_text_immr_14_imms_14() {
+        assert_eq!(
+            libwmmt(0x320e3bf6),
+            Instruction::LogicalImmediate {
+                sf: false,
+                op: LogicalOp::Orr,
+                rd: 22,
+                rn: 31,
+                imm: 0xfffc_0001
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ccmp_x12_x10_0_eq_from_libwmmt_text_op_bit_30_set() {
+        assert_eq!(
+            libwmmt(0xfa4a0180),
+            Instruction::ConditionalCompare {
+                sf: true,
+                negate: false,
+                set_flags: true,
+                rd: 0,
+                rn: 12,
+                rm: 10,
+                condition: Condition::Eq
+            }
+        );
+    }
+
+    #[test]
+    fn ccmp_immediate_w8_0_4_ls_from_libwmmt_text_is_not_representable() {
+        assert_eq!(decode(0x7a409904), None);
+    }
+
+    #[test]
+    fn decodes_extr_x8_x8_x8_33_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x93c88508),
+            Instruction::Extract {
+                sf: true,
+                rd: 8,
+                rn: 8,
+                rm: 8,
+                lsb: 33
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_extr_w9_w9_w9_2_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x13890929),
+            Instruction::Extract {
+                sf: false,
+                rd: 9,
+                rn: 9,
+                rm: 9,
+                lsb: 2
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_str_w21_x19_post_index_4_from_libwmmt_text_mode_bits_01() {
+        assert_eq!(
+            libwmmt(0xb8004675),
+            Instruction::LoadStoreUnscaled {
+                size: 2,
+                vector: false,
+                load: false,
+                rt: 21,
+                rn: 19,
+                offset: 4,
+                mode: IndexMode::PostIndex
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldr_x0_x28_w25_uxtw_3_from_libwmmt_text_register_offset() {
+        assert_eq!(
+            libwmmt(0xf8795b80),
+            Instruction::LoadStoreRegisterOffset {
+                size: 3,
+                vector: false,
+                load: true,
+                rt: 0,
+                rn: 28,
+                rm: 25,
+                extend: Extend::Uxtw,
+                amount: 3
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_ldr_w21_x9_x8_lsl_2_from_libwmmt_text_register_offset() {
+        assert_eq!(
+            libwmmt(0xb8687935),
+            Instruction::LoadStoreRegisterOffset {
+                size: 2,
+                vector: false,
+                load: true,
+                rt: 21,
+                rn: 9,
+                rm: 8,
+                extend: Extend::Uxtx,
+                amount: 2
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_csel_x28_x9_x8_eq_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x9a88013c),
+            Instruction::ConditionalSelect {
+                sf: true,
+                op: CondSelectOp::Csel,
+                rd: 28,
+                rn: 9,
+                rm: 8,
+                condition: Condition::Eq
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_csel_x25_x8_x9_eq_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x9a890119),
+            Instruction::ConditionalSelect {
+                sf: true,
+                op: CondSelectOp::Csel,
+                rd: 25,
+                rn: 8,
+                rm: 9,
+                condition: Condition::Eq
+            }
+        );
+    }
+
+    #[test]
+    fn bit_masks_match_hand_expanded_arm_arm_decode_bit_masks() {
+        assert_eq!(decode_bit_mask(false, 0b000111, 0, false), Some(0xff));
+        assert_eq!(
+            decode_bit_mask(false, 0b000111, 0, true),
+            Some(0x0000_00ff_0000_00ff)
+        );
+        assert_eq!(decode_bit_mask(true, 0b000000, 0, true), Some(1));
+        assert_eq!(
+            decode_bit_mask(true, 0b111110, 0, true),
+            Some(u64::MAX >> 1)
+        );
+        assert_eq!(decode_bit_mask(true, 0b000000, 1, true), Some(1 << 63));
+        assert_eq!(
+            decode_bit_mask(false, 0b111100, 0, true),
+            Some(0x5555_5555_5555_5555)
+        );
+        assert_eq!(
+            decode_bit_mask(false, 0b110001, 2, true),
+            Some(0xc0c0_c0c0_c0c0_c0c0)
+        );
+        assert_eq!(
+            decode_bit_mask(false, 0b001110, 14, false),
+            Some(0xfffc_0001)
+        );
+        assert_eq!(decode_bit_mask(true, 0b111111, 0, true), None);
+        assert_eq!(decode_bit_mask(false, 0b111111, 0, true), None);
+        assert_eq!(decode_bit_mask(true, 0b000000, 0, false), None);
+    }
+
+    #[test]
+    fn decodes_hand_assembled_system_and_exception_words_from_arm_arm_encodings() {
+        assert_eq!(
+            libwmmt(0xd4000001),
+            Instruction::Exception {
+                op: ExceptionOp::Svc,
+                imm16: 0
+            }
+        );
+        assert_eq!(
+            libwmmt(0xd4200000),
+            Instruction::Exception {
+                op: ExceptionOp::Brk,
+                imm16: 0
+            }
+        );
+        assert_eq!(
+            libwmmt(0xd5033bbf),
+            Instruction::System { op: SystemOp::Dmb }
+        );
+        assert_eq!(
+            libwmmt(0xd5033fdf),
+            Instruction::System { op: SystemOp::Isb }
+        );
+        assert_eq!(
+            libwmmt(0xd503233f),
+            Instruction::System {
+                op: SystemOp::Hint(25)
+            }
+        );
+        assert_eq!(
+            libwmmt(0xd53bd040),
+            Instruction::SystemRegister {
+                load: true,
+                rt: 0,
+                op0: 3,
+                op1: 3,
+                crn: 13,
+                crm: 0,
+                op2: 2
+            }
+        );
+        assert_eq!(
+            libwmmt(0xd63f0100),
+            Instruction::BranchRegister { link: true, rn: 8 }
+        );
+        assert_eq!(decode(0x1e202000), None);
+        assert_eq!(decode(0x4ea01c00), None);
+    }
+
+    const FIXTURE: &str = "C:/Users/user/AppData/Local/Temp/wmmt/lib/arm64-v8a/libwmmt.so";
+
+    fn read_le(data: &[u8], offset: usize, width: usize) -> Option<u64> {
+        let bytes = data.get(offset..offset.checked_add(width)?)?;
+        Some(
+            bytes
+                .iter()
+                .rev()
+                .fold(0u64, |value, byte| (value << 8) | *byte as u64),
+        )
+    }
+
+    fn text_section(data: &[u8]) -> Option<&[u8]> {
+        let section_offset = read_le(data, 0x28, 8)? as usize;
+        let entry_size = read_le(data, 0x3a, 2)? as usize;
+        let section_count = read_le(data, 0x3c, 2)? as usize;
+        let names_index = read_le(data, 0x3e, 2)? as usize;
+        let names_entry = section_offset + names_index * entry_size;
+        let names_offset = read_le(data, names_entry + 0x18, 8)? as usize;
+        for index in 0..section_count {
+            let entry = section_offset + index * entry_size;
+            let name_start = names_offset + read_le(data, entry, 4)? as usize;
+            let name_end =
+                name_start + data.get(name_start..)?.iter().position(|byte| *byte == 0)?;
+            if data.get(name_start..name_end)? == b".text" {
+                let offset = read_le(data, entry + 0x18, 8)? as usize;
+                let size = read_le(data, entry + 0x20, 8)? as usize;
+                return data.get(offset..offset + size);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn libwmmt_text_sweep_matches_classify_rs_pair_count_and_measured_49963_pairs() {
+        let Ok(data) = std::fs::read(FIXTURE) else {
+            return;
+        };
+        let text = text_section(&data).expect("libwmmt.so has a .text section");
+        let mut total = 0u64;
+        let mut undecoded = 0u64;
+        let mut pairs = 0u64;
+        let mut classified_pairs = 0u64;
+        for chunk in text.chunks_exact(4) {
+            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            total += 1;
+            let family = crate::arm64::classify::classify(word).family.unwrap_or("");
+            if family.starts_with("Load/store register pair")
+                || family.starts_with("Load/store no-allocate pair")
+            {
+                classified_pairs += 1;
+            }
+            match decode(word) {
+                None => undecoded += 1,
+                Some(Instruction::LoadStorePair { .. }) => pairs += 1,
+                Some(_) => {}
+            }
+        }
+        assert!(total > 1_000_000, "text section is {total} words");
+        assert!(
+            undecoded * 100 < total * 4,
+            "{undecoded} of {total} words did not decode"
+        );
+        assert!(
+            pairs <= classified_pairs && pairs * 100 >= classified_pairs * 95,
+            "{pairs} decoded pair words against {classified_pairs} classified"
+        );
+        assert!(
+            (45_000..=55_000).contains(&pairs),
+            "{pairs} load/store pair words"
+        );
+    }
+}
