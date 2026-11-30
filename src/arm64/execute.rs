@@ -1,8 +1,9 @@
 use crate::arm64::decode::{
     decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, FpConvertOp, FpOneSourceOp,
     FpPrecision, FpThreeSourceOp, FpTwoSourceOp, IndexMode, Instruction, LogicalOp, MoveWideOp,
-    OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp, VectorCopyOp, VectorImmediateOp,
-    VectorShiftOp, VectorThreeSameOp,
+    OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp, VectorAcrossLanesOp,
+    VectorByElementOp, VectorCopyOp, VectorImmediateOp, VectorPermuteOp, VectorShiftOp,
+    VectorThreeSameOp, VectorTwoRegMiscOp,
 };
 use crate::arm64::memory::{AddressSpace, Fault};
 use crate::arm64::regs::Registers;
@@ -737,6 +738,146 @@ impl<'a> Interpreter<'a> {
                 };
                 self.registers.write_vector(rd, result);
             }
+            Instruction::VectorTwoRegMisc {
+                q,
+                op,
+                element_bits,
+                rd,
+                rn,
+            } => {
+                let n = self.registers.read_vector(rn);
+                let width_mask = if q { u128::MAX } else { u128::from(u64::MAX) };
+                let result = match op {
+                    VectorTwoRegMiscOp::Mvn => !n & width_mask,
+                    VectorTwoRegMiscOp::Cnt => {
+                        let mut value = 0u128;
+                        for lane in 0..16u8 {
+                            let byte = read_lane(n, 8, lane).count_ones();
+                            write_lane(&mut value, 8, lane, u64::from(byte));
+                        }
+                        value & width_mask
+                    }
+                    VectorTwoRegMiscOp::Xtn => {
+                        let source_bits = element_bits * 2;
+                        let lanes = 64 / u32::from(element_bits);
+                        let mut value = if q { self.registers.read_vector(rd) } else { 0 };
+                        for lane in 0..lanes {
+                            let element = read_lane(n, source_bits, lane as u8);
+                            let target = if q { lane + lanes } else { lane };
+                            write_lane(&mut value, element_bits, target as u8, element);
+                        }
+                        value
+                    }
+                    VectorTwoRegMiscOp::Saddw => {
+                        let source_bits = element_bits / 2;
+                        let lanes = 128 / u32::from(element_bits);
+                        let mut value = 0u128;
+                        for lane in 0..lanes {
+                            let index = lane as u8;
+                            let a = read_lane(n, element_bits, index);
+                            let source = if q { index + lanes as u8 } else { index };
+                            let b = read_lane(self.registers.read_vector(rd), source_bits, source);
+                            let widened = sign_extend(b, u32::from(source_bits)) as u64;
+                            write_lane(&mut value, element_bits, index, a.wrapping_add(widened));
+                        }
+                        value
+                    }
+                    VectorTwoRegMiscOp::Rev64 => {
+                        let lanes = 128 / u32::from(element_bits);
+                        let per_half = 64 / u32::from(element_bits);
+                        let mut value = 0u128;
+                        for lane in 0..lanes {
+                            let half = lane / per_half;
+                            let offset = lane % per_half;
+                            let source = half * per_half + (per_half - 1 - offset);
+                            let element = read_lane(n, element_bits, source as u8);
+                            write_lane(&mut value, element_bits, lane as u8, element);
+                        }
+                        value
+                    }
+                    _ => {
+                        let lanes = if q {
+                            128 / u32::from(element_bits)
+                        } else {
+                            64 / u32::from(element_bits)
+                        };
+                        let mut value = 0u128;
+                        for lane in 0..lanes {
+                            let index = lane as u8;
+                            let a = read_lane(n, element_bits, index);
+                            let r = match op {
+                                VectorTwoRegMiscOp::Scvtf => {
+                                    let v = sign_extend(a, u32::from(element_bits)) as f64;
+                                    if element_bits == 64 {
+                                        v.to_bits()
+                                    } else {
+                                        u64::from((v as f32).to_bits())
+                                    }
+                                }
+                                VectorTwoRegMiscOp::Ucvtf => {
+                                    let v = a as f64;
+                                    if element_bits == 64 {
+                                        v.to_bits()
+                                    } else {
+                                        u64::from((v as f32).to_bits())
+                                    }
+                                }
+                                VectorTwoRegMiscOp::Fcvtzs => {
+                                    let v = if element_bits == 64 {
+                                        f64::from_bits(a)
+                                    } else {
+                                        f64::from(f32::from_bits(a as u32))
+                                    };
+                                    fp_to_signed(v.trunc(), element_bits == 64)
+                                }
+                                VectorTwoRegMiscOp::Fneg => a ^ (1u64 << (element_bits - 1)),
+                                VectorTwoRegMiscOp::Neg => (0u64).wrapping_sub(a),
+                                VectorTwoRegMiscOp::CmeqZero => {
+                                    if a == 0 {
+                                        if element_bits == 64 {
+                                            u64::MAX
+                                        } else {
+                                            (1u64 << element_bits) - 1
+                                        }
+                                    } else {
+                                        0
+                                    }
+                                }
+                                VectorTwoRegMiscOp::CmgtZero => {
+                                    if sign_extend(a, u32::from(element_bits)) > 0 {
+                                        if element_bits == 64 {
+                                            u64::MAX
+                                        } else {
+                                            (1u64 << element_bits) - 1
+                                        }
+                                    } else {
+                                        0
+                                    }
+                                }
+                                VectorTwoRegMiscOp::CmltZero => {
+                                    if sign_extend(a, u32::from(element_bits)) < 0 {
+                                        if element_bits == 64 {
+                                            u64::MAX
+                                        } else {
+                                            (1u64 << element_bits) - 1
+                                        }
+                                    } else {
+                                        0
+                                    }
+                                }
+                                _ => {
+                                    return Err(
+                                        self.unsupported("AArch64 SIMD two register", "misc")
+                                    )
+                                }
+                            };
+                            write_lane(&mut value, element_bits, index, r);
+                        }
+                        value
+                    }
+                };
+                self.registers.write_vector(rd, result);
+            }
             Instruction::VectorShift {
                 q,
                 op,
@@ -840,6 +981,7 @@ impl<'a> Interpreter<'a> {
                 element_bits,
                 index,
                 source_index,
+                scalar,
                 rd,
                 rn,
             } => {
@@ -864,7 +1006,12 @@ impl<'a> Interpreter<'a> {
                     VectorCopyOp::DupElement => {
                         let element =
                             read_lane(self.registers.read_vector(rn), element_bits, index);
-                        self.registers.write_vector(rd, u128::from(element));
+                        let mut value = 0u128;
+                        let count = if scalar { 1 } else { lanes };
+                        for lane in 0..count {
+                            value |= u128::from(element) << (lane * u32::from(element_bits));
+                        }
+                        self.registers.write_vector(rd, value);
                     }
                     VectorCopyOp::InsGeneral => {
                         let element = if element_bits == 64 {
@@ -893,6 +1040,404 @@ impl<'a> Interpreter<'a> {
                             read_lane(self.registers.read_vector(rn), element_bits, index);
                         let widened = sign_extend(element, u32::from(element_bits)) as u64;
                         self.registers.write(rd, widened);
+                    }
+                }
+            }
+            Instruction::VectorPermute {
+                q,
+                op,
+                element_bits,
+                imm4,
+                rd,
+                rn,
+                rm,
+            } => {
+                let n = self.registers.read_vector(rn);
+                let m = self.registers.read_vector(rm);
+                let width_mask = if q { u128::MAX } else { u128::from(u64::MAX) };
+                let result = match op {
+                    VectorPermuteOp::Ext => {
+                        let shift = u32::from(imm4) * 8;
+                        let low = n & width_mask;
+                        let high = m & width_mask;
+                        if shift == 0 {
+                            low
+                        } else {
+                            ((low >> shift) | (high << (128 - shift))) & width_mask
+                        }
+                    }
+                    _ => {
+                        let lanes = if q {
+                            128 / u32::from(element_bits)
+                        } else {
+                            64 / u32::from(element_bits)
+                        };
+                        let half = lanes / 2;
+                        let mut value = 0u128;
+                        for lane in 0..lanes {
+                            let (index, from_m) = match op {
+                                VectorPermuteOp::Uzp1 => {
+                                    if lane < half {
+                                        (lane * 2, false)
+                                    } else {
+                                        ((lane - half) * 2, true)
+                                    }
+                                }
+                                VectorPermuteOp::Uzp2 => {
+                                    if lane < half {
+                                        (lane * 2 + 1, false)
+                                    } else {
+                                        ((lane - half) * 2 + 1, true)
+                                    }
+                                }
+                                VectorPermuteOp::Trn1 => {
+                                    if lane % 2 == 0 {
+                                        (lane, false)
+                                    } else {
+                                        (lane - 1, true)
+                                    }
+                                }
+                                VectorPermuteOp::Trn2 => {
+                                    if lane % 2 == 0 {
+                                        (lane + 1, false)
+                                    } else {
+                                        (lane, true)
+                                    }
+                                }
+                                VectorPermuteOp::Zip1 => (lane / 2, lane % 2 == 1),
+                                VectorPermuteOp::Zip2 => (lane / 2 + half, lane % 2 == 1),
+                                VectorPermuteOp::Ext => (lane, false),
+                            };
+                            let element = if from_m {
+                                read_lane(m, element_bits, index as u8)
+                            } else {
+                                read_lane(n, element_bits, index as u8)
+                            };
+                            write_lane(&mut value, element_bits, lane as u8, element);
+                        }
+                        value
+                    }
+                };
+                self.registers.write_vector(rd, result);
+            }
+            Instruction::VectorTable {
+                q,
+                tbx,
+                len,
+                rd,
+                rn,
+                rm,
+            } => {
+                let bytes = if q { 16u8 } else { 8u8 };
+                let count = u32::from(len) + 1;
+                let m = self.registers.read_vector(rm);
+                let mut value = if tbx {
+                    self.registers.read_vector(rd)
+                } else {
+                    0
+                };
+                for index in 0..bytes {
+                    let selector = read_lane(m, 8, index);
+                    if selector < u64::from(count) * 8 {
+                        let register = (u32::from(rn) + (selector / 8) as u32) % 32;
+                        let byte = read_lane(
+                            self.registers.read_vector(register as u8),
+                            8,
+                            (selector % 8) as u8,
+                        );
+                        write_lane(&mut value, 8, index, byte);
+                    }
+                }
+                self.registers.write_vector(rd, value);
+            }
+            Instruction::VectorAcrossLanes {
+                q,
+                op,
+                element_bits,
+                rd,
+                rn,
+            } => {
+                let n = self.registers.read_vector(rn);
+                let lanes = if q {
+                    128 / u32::from(element_bits)
+                } else {
+                    64 / u32::from(element_bits)
+                };
+                let result = match op {
+                    VectorAcrossLanesOp::Saddlv | VectorAcrossLanesOp::Uaddlv => {
+                        let mut sum = 0i128;
+                        for lane in 0..lanes {
+                            let element = read_lane(n, element_bits, lane as u8);
+                            sum += if matches!(op, VectorAcrossLanesOp::Saddlv) {
+                                i128::from(sign_extend(element, u32::from(element_bits)))
+                            } else {
+                                i128::from(element)
+                            };
+                        }
+                        let bits = u32::from(element_bits) * 2;
+                        sum as u128 & ((1u128 << bits) - 1)
+                    }
+                    VectorAcrossLanesOp::Smaxv | VectorAcrossLanesOp::Umaxv => {
+                        let mut best = read_lane(n, element_bits, 0);
+                        for lane in 1..lanes {
+                            let element = read_lane(n, element_bits, lane as u8);
+                            let better = if matches!(op, VectorAcrossLanesOp::Smaxv) {
+                                i64::from(sign_extend(element, u32::from(element_bits)))
+                                    > i64::from(sign_extend(best, u32::from(element_bits)))
+                            } else {
+                                element > best
+                            };
+                            if better {
+                                best = element;
+                            }
+                        }
+                        u128::from(best)
+                    }
+                    VectorAcrossLanesOp::Addv => {
+                        let mut sum = 0u128;
+                        for lane in 0..lanes {
+                            sum = sum.wrapping_add(u128::from(read_lane(
+                                n,
+                                element_bits,
+                                lane as u8,
+                            )));
+                        }
+                        sum & ((1u128 << u32::from(element_bits)) - 1)
+                    }
+                };
+                self.registers.write_vector(rd, result);
+            }
+            Instruction::VectorByElement {
+                q,
+                scalar,
+                op,
+                element_bits,
+                index,
+                rd,
+                rn,
+                rm,
+            } => {
+                let n = self.registers.read_vector(rn);
+                let m = self.registers.read_vector(rm);
+                let element = read_lane(m, element_bits, index);
+                let lanes = if scalar {
+                    1
+                } else if q {
+                    128 / u32::from(element_bits)
+                } else {
+                    64 / u32::from(element_bits)
+                };
+                let mut value = if matches!(op, VectorByElementOp::Fmul) {
+                    0
+                } else {
+                    self.registers.read_vector(rd)
+                };
+                for lane in 0..lanes {
+                    let a = read_lane(n, element_bits, lane as u8);
+                    let acc = read_lane(value, element_bits, lane as u8);
+                    let result = if element_bits == 32 {
+                        let a = f32::from_bits(a as u32);
+                        let b = f32::from_bits(element as u32);
+                        let acc = f32::from_bits(acc as u32);
+                        let r = match op {
+                            VectorByElementOp::Fmla => acc + a * b,
+                            VectorByElementOp::Fmls => acc - a * b,
+                            VectorByElementOp::Fmul => a * b,
+                        };
+                        u64::from(r.to_bits())
+                    } else {
+                        let a = f64::from_bits(a);
+                        let b = f64::from_bits(element);
+                        let acc = f64::from_bits(acc);
+                        let r = match op {
+                            VectorByElementOp::Fmla => acc + a * b,
+                            VectorByElementOp::Fmls => acc - a * b,
+                            VectorByElementOp::Fmul => a * b,
+                        };
+                        r.to_bits()
+                    };
+                    write_lane(&mut value, element_bits, lane as u8, result);
+                }
+                self.registers.write_vector(rd, value);
+            }
+            Instruction::VectorMultiple {
+                q,
+                load,
+                rpt,
+                selem,
+                element_bits,
+                wback,
+                rm,
+                rd,
+                rn,
+            } => {
+                let datasize = if q { 128u32 } else { 64u32 };
+                let elements = datasize / u32::from(element_bits);
+                let ebytes = u64::from(element_bits / 8);
+                let size = (element_bits / 8).trailing_zeros() as u8;
+                let address = self.registers.read_sp(rn);
+                let mut offset = 0u64;
+                for r in 0..rpt {
+                    for e in 0..elements {
+                        let mut t = (rd + r) % 32;
+                        for _ in 0..selem {
+                            let eaddr = address.wrapping_add(offset);
+                            if load {
+                                let value = self.load(eaddr, size)?;
+                                let mut vector = self.registers.read_vector(t);
+                                write_lane(&mut vector, element_bits, e as u8, value);
+                                self.registers.write_vector(t, vector);
+                            } else {
+                                let value =
+                                    read_lane(self.registers.read_vector(t), element_bits, e as u8);
+                                self.store(eaddr, size, value)?;
+                            }
+                            offset += ebytes;
+                            t = (t + 1) % 32;
+                        }
+                    }
+                }
+                if wback {
+                    let delta = if rm == 31 {
+                        u64::from(rpt) * u64::from(selem) * u64::from(datasize / 8)
+                    } else {
+                        self.registers.read(rm)
+                    };
+                    self.registers.write_sp(rn, address.wrapping_add(delta));
+                }
+            }
+            Instruction::VectorSingle {
+                q,
+                load,
+                replicate,
+                selem,
+                element_bits,
+                index,
+                wback,
+                rm,
+                rd,
+                rn,
+            } => {
+                let datasize = if q { 128u32 } else { 64u32 };
+                let ebytes = u64::from(element_bits / 8);
+                let size = (element_bits / 8).trailing_zeros() as u8;
+                let address = self.registers.read_sp(rn);
+                let mut offset = 0u64;
+                let mut t = rd;
+                for _ in 0..selem {
+                    let eaddr = address.wrapping_add(offset);
+                    if load {
+                        let value = self.load(eaddr, size)?;
+                        if replicate {
+                            let mut vector = 0u128;
+                            let lanes = datasize / u32::from(element_bits);
+                            for lane in 0..lanes {
+                                write_lane(&mut vector, element_bits, lane as u8, value);
+                            }
+                            self.registers.write_vector(t, vector);
+                        } else {
+                            let mut vector = self.registers.read_vector(t);
+                            write_lane(&mut vector, element_bits, index, value);
+                            self.registers.write_vector(t, vector);
+                        }
+                    } else {
+                        let value = read_lane(self.registers.read_vector(t), element_bits, index);
+                        self.store(eaddr, size, value)?;
+                    }
+                    offset += ebytes;
+                    t = (t + 1) % 32;
+                }
+                if wback {
+                    let delta = if rm == 31 {
+                        u64::from(selem) * ebytes
+                    } else {
+                        self.registers.read(rm)
+                    };
+                    self.registers.write_sp(rn, address.wrapping_add(delta));
+                }
+            }
+            Instruction::Exclusive {
+                size,
+                load,
+                ordered,
+                rs,
+                rn,
+                rt,
+            } => {
+                let address = self.registers.read_sp(rn);
+                if load {
+                    let value = self.load(address, size)?;
+                    self.registers.write(rt, value);
+                } else {
+                    let value = self.registers.read(rt);
+                    self.store(address, size, value)?;
+                    if !ordered {
+                        self.registers.write(rs, 0);
+                    }
+                }
+            }
+            Instruction::AtomicRmw {
+                size,
+                load,
+                acquire_release,
+                swap,
+                rs,
+                rn,
+                rt,
+            } => {
+                let _ = acquire_release;
+                let address = self.registers.read_sp(rn);
+                let old = self.load(address, size)?;
+                let operand = self.registers.read(rs);
+                let new = if swap {
+                    operand
+                } else {
+                    old.wrapping_add(operand)
+                };
+                self.store(address, size, new)?;
+                if load {
+                    self.registers.write(rt, old);
+                }
+            }
+            Instruction::FloatingPointFixedConvert {
+                precision,
+                sf,
+                op,
+                fbits,
+                rd,
+                rn,
+            } => {
+                let scale = 2f64.powi(i32::from(fbits));
+                match op {
+                    FpConvertOp::Scvtf => {
+                        let raw = self.registers.read(rn);
+                        let signed = if sf {
+                            raw as i64
+                        } else {
+                            i64::from(raw as u32 as i32)
+                        };
+                        self.write_fp(rd, precision, signed as f64 / scale);
+                    }
+                    FpConvertOp::Ucvtf => {
+                        let raw = self.registers.read(rn);
+                        let unsigned = if sf { raw } else { u64::from(raw as u32) };
+                        self.write_fp(rd, precision, unsigned as f64 / scale);
+                    }
+                    FpConvertOp::Fcvtzs | FpConvertOp::Fcvtzu => {
+                        let bits = self.registers.read_vector(rn);
+                        let value = match precision {
+                            FpPrecision::Single => f64::from(f32::from_bits(bits as u32)),
+                            FpPrecision::Double => f64::from_bits(bits as u64),
+                        };
+                        let result = if matches!(op, FpConvertOp::Fcvtzs) {
+                            fp_to_signed((value * scale).trunc(), sf)
+                        } else {
+                            fp_to_unsigned((value * scale).trunc(), sf)
+                        };
+                        self.registers.write(rd, result);
+                    }
+                    _ => {
+                        return Err(self.unsupported("AArch64 floating point", "fixed convert"));
                     }
                 }
             }
@@ -3860,6 +4405,7 @@ mod tests {
             element_bits,
             index,
             source_index,
+            scalar: false,
             rd: 0,
             rn: 1,
         }
@@ -3900,7 +4446,16 @@ mod tests {
             run(
                 it,
                 0x5e040420,
-                copy(true, VectorCopyOp::DupElement, 32, 0, 0),
+                Instruction::VectorCopy {
+                    q: true,
+                    op: VectorCopyOp::DupElement,
+                    element_bits: 32,
+                    index: 0,
+                    source_index: 0,
+                    scalar: true,
+                    rd: 0,
+                    rn: 1,
+                },
             )
             .unwrap();
             assert_eq!(it.registers.read_vector(0), u128::from(0xdead_beefu64));
@@ -4063,6 +4618,582 @@ mod tests {
             )
             .unwrap();
             assert_eq!(it.registers.read_vector(0), 0x000f);
+        });
+    }
+
+    fn two_reg_misc(q: bool, op: VectorTwoRegMiscOp, element_bits: u8) -> Instruction {
+        Instruction::VectorTwoRegMisc {
+            q,
+            op,
+            element_bits,
+            rd: 0,
+            rn: 1,
+        }
+    }
+
+    #[test]
+    fn scvtf_vector_converts_signed_words_to_singles() {
+        with(|it| {
+            it.registers
+                .write_vector(1, replicate(u64::from((-3i32) as u32), 32, 4));
+            run(
+                it,
+                0x4e21d800,
+                two_reg_misc(true, VectorTwoRegMiscOp::Scvtf, 32),
+            )
+            .unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                replicate(u64::from((-3.0f32).to_bits()), 32, 4)
+            );
+        });
+    }
+
+    #[test]
+    fn xtn_narrows_halfwords_to_bytes() {
+        with(|it| {
+            it.registers.write_vector(1, replicate(0x0102, 16, 8));
+            run(
+                it,
+                0x0e212854,
+                two_reg_misc(false, VectorTwoRegMiscOp::Xtn, 8),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0x02, 8, 8));
+        });
+    }
+
+    #[test]
+    fn cmeq_zero_sets_all_ones_for_zero_lanes() {
+        with(|it| {
+            it.registers.write_vector(1, 0x0100);
+            run(
+                it,
+                0x4e209801,
+                two_reg_misc(true, VectorTwoRegMiscOp::CmeqZero, 8),
+            )
+            .unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                0xffff_ffff_ffff_ffff_ffff_ffff_ffff_00ff
+            );
+        });
+    }
+
+    #[test]
+    fn mvn_inverts_every_bit() {
+        with(|it| {
+            it.registers.write_vector(1, 0x0f);
+            run(
+                it,
+                0x2e205820,
+                two_reg_misc(false, VectorTwoRegMiscOp::Mvn, 128),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 0xffff_ffff_ffff_fff0);
+        });
+    }
+
+    #[test]
+    fn cnt_counts_set_bits_per_byte() {
+        with(|it| {
+            it.registers.write_vector(1, 0xff);
+            run(
+                it,
+                0x0e205820,
+                two_reg_misc(false, VectorTwoRegMiscOp::Cnt, 8),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 8);
+        });
+    }
+
+    fn permute(q: bool, op: VectorPermuteOp, element_bits: u8, imm4: u8) -> Instruction {
+        Instruction::VectorPermute {
+            q,
+            op,
+            element_bits,
+            imm4,
+            rd: 0,
+            rn: 1,
+            rm: 2,
+        }
+    }
+
+    #[test]
+    fn dup_element_replicates_a_lane() {
+        with(|it| {
+            it.registers
+                .write_vector(1, 0x0000_0004_0000_0003_0000_0002_0000_0001);
+            run(
+                it,
+                0x4e0c0420,
+                copy(false, VectorCopyOp::DupElement, 32, 1, 0),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 0x0000_0002_0000_0002);
+        });
+    }
+
+    #[test]
+    fn zip1_interleaves_the_low_halves() {
+        with(|it| {
+            it.registers
+                .write_vector(1, 0x0000_0004_0000_0003_0000_0002_0000_0001);
+            it.registers
+                .write_vector(2, 0x0000_0008_0000_0007_0000_0006_0000_0005);
+            run(it, 0x4e803801, permute(true, VectorPermuteOp::Zip1, 32, 0)).unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                0x0000_0006_0000_0002_0000_0005_0000_0001
+            );
+        });
+    }
+
+    #[test]
+    fn trn1_transposes_pairs() {
+        with(|it| {
+            it.registers
+                .write_vector(1, 0x0000_0004_0000_0003_0000_0002_0000_0001);
+            it.registers
+                .write_vector(2, 0x0000_0008_0000_0007_0000_0006_0000_0005);
+            run(it, 0x4e822800, permute(true, VectorPermuteOp::Trn1, 32, 0)).unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                0x0000_0007_0000_0003_0000_0005_0000_0001
+            );
+        });
+    }
+
+    #[test]
+    fn uzp1_takes_the_even_elements() {
+        with(|it| {
+            it.registers
+                .write_vector(1, 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100);
+            it.registers
+                .write_vector(2, 0x1f1e_1d1c_1b1a_1918_1716_1514_1312_1110);
+            run(it, 0x4e031850, permute(true, VectorPermuteOp::Uzp1, 8, 0)).unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                0x1e1c_1a18_1614_1210_0e0c_0a08_0604_0200
+            );
+        });
+    }
+
+    #[test]
+    fn ext_extracts_across_the_register_pair() {
+        with(|it| {
+            it.registers
+                .write_vector(1, 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100);
+            it.registers
+                .write_vector(2, 0x1f1e_1d1c_1b1a_1918_1716_1514_1312_1110);
+            run(it, 0x6e014022, permute(true, VectorPermuteOp::Ext, 8, 8)).unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                0x1716_1514_1312_1110_0f0e_0d0c_0b0a_0908
+            );
+        });
+    }
+
+    #[test]
+    fn tbl_looks_up_bytes_in_the_table() {
+        with(|it| {
+            it.registers
+                .write_vector(1, 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100);
+            it.registers
+                .write_vector(2, 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100);
+            run(
+                it,
+                0x4e1a0211,
+                Instruction::VectorTable {
+                    q: true,
+                    tbx: false,
+                    len: 0,
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                0x0000_0000_0000_0000_0706_0504_0302_0100
+            );
+        });
+    }
+
+    #[test]
+    fn addv_sums_every_lane() {
+        with(|it| {
+            it.registers
+                .write_vector(1, 0x0000_0004_0000_0003_0000_0002_0000_0001);
+            run(
+                it,
+                0x4eb1b821,
+                Instruction::VectorAcrossLanes {
+                    q: true,
+                    op: VectorAcrossLanesOp::Addv,
+                    element_bits: 32,
+                    rd: 0,
+                    rn: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 10);
+        });
+    }
+
+    #[test]
+    fn umaxv_takes_the_unsigned_maximum() {
+        with(|it| {
+            it.registers
+                .write_vector(1, 0x0000_0004_ffff_ffff_0000_0002_0000_0001);
+            run(
+                it,
+                0x6eb0a800,
+                Instruction::VectorAcrossLanes {
+                    q: true,
+                    op: VectorAcrossLanesOp::Umaxv,
+                    element_bits: 32,
+                    rd: 0,
+                    rn: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 0xffff_ffff);
+        });
+    }
+
+    #[test]
+    fn uaddlv_widens_the_sum() {
+        with(|it| {
+            it.registers.write_vector(1, 0x0101_0101_0101_0101);
+            run(
+                it,
+                0x2e303842,
+                Instruction::VectorAcrossLanes {
+                    q: false,
+                    op: VectorAcrossLanesOp::Uaddlv,
+                    element_bits: 8,
+                    rd: 0,
+                    rn: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 8);
+        });
+    }
+
+    #[test]
+    fn fmla_by_element_accumulates() {
+        with(|it| {
+            it.registers.write_vector(
+                0,
+                u128::from(1.0f32.to_bits()) << 32 | u128::from(1.0f32.to_bits()),
+            );
+            it.registers.write_vector(
+                1,
+                u128::from(3.0f32.to_bits()) << 32 | u128::from(2.0f32.to_bits()),
+            );
+            it.registers.write_vector(
+                2,
+                u128::from(1.0f32.to_bits()) << 32 | u128::from(1.0f32.to_bits()),
+            );
+            run(
+                it,
+                0x0f801022,
+                Instruction::VectorByElement {
+                    q: false,
+                    scalar: false,
+                    op: VectorByElementOp::Fmla,
+                    element_bits: 32,
+                    index: 0,
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                u128::from(4.0f32.to_bits()) << 32 | u128::from(3.0f32.to_bits())
+            );
+        });
+    }
+
+    #[test]
+    fn fmul_by_element_multiplies() {
+        with(|it| {
+            it.registers.write_vector(
+                1,
+                u128::from(3.0f32.to_bits()) << 32 | u128::from(2.0f32.to_bits()),
+            );
+            it.registers.write_vector(2, u128::from(4.0f32.to_bits()));
+            run(
+                it,
+                0x0f809020,
+                Instruction::VectorByElement {
+                    q: false,
+                    scalar: false,
+                    op: VectorByElementOp::Fmul,
+                    element_bits: 32,
+                    index: 0,
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                it.registers.read_vector(0),
+                u128::from(12.0f32.to_bits()) << 32 | u128::from(8.0f32.to_bits())
+            );
+        });
+    }
+
+    #[test]
+    fn ld1_multiple_loads_consecutive_registers() {
+        with(|it| {
+            it.registers.x[1] = DATA;
+            for index in 0..8u64 {
+                it.memory
+                    .write_u64(DATA + index * 8, 0x1111 * (index + 1))
+                    .unwrap();
+            }
+            run(
+                it,
+                0x4c402d14,
+                Instruction::VectorMultiple {
+                    q: true,
+                    load: true,
+                    rpt: 4,
+                    selem: 1,
+                    element_bits: 64,
+                    wback: false,
+                    rm: 0,
+                    rd: 0,
+                    rn: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), (0x2222u128 << 64) | 0x1111);
+            assert_eq!(it.registers.read_vector(1), (0x4444u128 << 64) | 0x3333);
+            assert_eq!(it.registers.read_vector(2), (0x6666u128 << 64) | 0x5555);
+            assert_eq!(it.registers.read_vector(3), (0x8888u128 << 64) | 0x7777);
+        });
+    }
+
+    #[test]
+    fn st1_multiple_stores_consecutive_registers() {
+        with(|it| {
+            it.registers.x[1] = DATA;
+            it.registers.write_vector(0, (0x2222u128 << 64) | 0x1111);
+            it.registers.write_vector(1, (0x4444u128 << 64) | 0x3333);
+            run(
+                it,
+                0x4c002d10,
+                Instruction::VectorMultiple {
+                    q: true,
+                    load: false,
+                    rpt: 2,
+                    selem: 1,
+                    element_bits: 64,
+                    wback: false,
+                    rm: 0,
+                    rd: 0,
+                    rn: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.memory.read_u64(DATA), Ok(0x1111));
+            assert_eq!(it.memory.read_u64(DATA + 8), Ok(0x2222));
+            assert_eq!(it.memory.read_u64(DATA + 16), Ok(0x3333));
+            assert_eq!(it.memory.read_u64(DATA + 24), Ok(0x4444));
+        });
+    }
+
+    #[test]
+    fn ld1_single_loads_one_lane() {
+        with(|it| {
+            it.registers.x[1] = DATA;
+            it.memory.write_u32(DATA, 0xabcd).unwrap();
+            run(
+                it,
+                0x0d409280,
+                Instruction::VectorSingle {
+                    q: false,
+                    load: true,
+                    replicate: false,
+                    selem: 1,
+                    element_bits: 32,
+                    index: 1,
+                    wback: false,
+                    rm: 0,
+                    rd: 0,
+                    rn: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), 0xabcd_0000_0000);
+        });
+    }
+
+    #[test]
+    fn ld1r_replicates_the_element() {
+        with(|it| {
+            it.registers.x[1] = DATA;
+            it.memory.write_u32(DATA, 0xabcd).unwrap();
+            run(
+                it,
+                0x4d40c921,
+                Instruction::VectorSingle {
+                    q: true,
+                    load: true,
+                    replicate: true,
+                    selem: 1,
+                    element_bits: 32,
+                    index: 0,
+                    wback: false,
+                    rm: 0,
+                    rd: 0,
+                    rn: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), replicate(0xabcd, 32, 4));
+        });
+    }
+
+    #[test]
+    fn ldar_loads_and_stlr_stores() {
+        with(|it| {
+            it.registers.x[1] = DATA;
+            it.memory.write_u64(DATA, 0x1234).unwrap();
+            run(
+                it,
+                0xc8dffd08,
+                Instruction::Exclusive {
+                    size: 3,
+                    load: true,
+                    ordered: true,
+                    rs: 31,
+                    rn: 1,
+                    rt: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 0x1234);
+            it.registers.x[2] = 0x5678;
+            run(
+                it,
+                0xc89ffd28,
+                Instruction::Exclusive {
+                    size: 3,
+                    load: false,
+                    ordered: true,
+                    rs: 31,
+                    rn: 1,
+                    rt: 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.memory.read_u64(DATA), Ok(0x5678));
+        });
+    }
+
+    #[test]
+    fn stxr_reports_success() {
+        with(|it| {
+            it.registers.x[1] = DATA;
+            it.registers.x[2] = 0x99;
+            it.registers.x[0] = 1;
+            run(
+                it,
+                0x880f7c31,
+                Instruction::Exclusive {
+                    size: 2,
+                    load: false,
+                    ordered: false,
+                    rs: 0,
+                    rn: 1,
+                    rt: 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 0);
+            assert_eq!(it.memory.read_u32(DATA), Ok(0x99));
+        });
+    }
+
+    #[test]
+    fn ldadd_returns_the_old_value() {
+        with(|it| {
+            it.registers.x[1] = DATA;
+            it.registers.x[0] = 5;
+            it.memory.write_u32(DATA, 7).unwrap();
+            run(
+                it,
+                0xb8200020,
+                Instruction::AtomicRmw {
+                    size: 2,
+                    load: true,
+                    acquire_release: false,
+                    swap: false,
+                    rs: 0,
+                    rn: 1,
+                    rt: 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[2], 7);
+            assert_eq!(it.memory.read_u32(DATA), Ok(12));
+        });
+    }
+
+    #[test]
+    fn scvtf_fixed_point_divides_by_the_scale() {
+        with(|it| {
+            it.registers.x[1] = 24;
+            run(
+                it,
+                0x1e02f525,
+                Instruction::FloatingPointFixedConvert {
+                    precision: FpPrecision::Single,
+                    sf: false,
+                    op: FpConvertOp::Scvtf,
+                    fbits: 3,
+                    rd: 0,
+                    rn: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::from(3.0f32.to_bits()));
+        });
+    }
+
+    #[test]
+    fn ldpsw_sign_extends_both_words() {
+        with(|it| {
+            it.registers.x[2] = DATA;
+            it.memory.write_u32(DATA, 0xffff_ffff).unwrap();
+            it.memory.write_u32(DATA + 4, 7).unwrap();
+            run(
+                it,
+                0x6955a3e9,
+                Instruction::LoadStorePair {
+                    size: 2,
+                    vector: false,
+                    load: true,
+                    rt: 0,
+                    rt2: 1,
+                    rn: 2,
+                    offset: 0,
+                    mode: IndexMode::Offset,
+                },
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], u64::MAX);
+            assert_eq!(it.registers.x[1], 7);
         });
     }
 }

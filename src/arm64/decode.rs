@@ -232,6 +232,23 @@ pub enum VectorImmediateOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorTwoRegMiscOp {
+    Scvtf,
+    Ucvtf,
+    Fcvtzs,
+    CmeqZero,
+    CmgtZero,
+    CmltZero,
+    Xtn,
+    Cnt,
+    Mvn,
+    Neg,
+    Fneg,
+    Rev64,
+    Saddw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorShiftOp {
     Sshr,
     Ushr,
@@ -250,6 +267,33 @@ pub enum VectorCopyOp {
     InsElement,
     Umov,
     Smov,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorAcrossLanesOp {
+    Saddlv,
+    Uaddlv,
+    Smaxv,
+    Umaxv,
+    Addv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorByElementOp {
+    Fmla,
+    Fmls,
+    Fmul,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorPermuteOp {
+    Uzp1,
+    Uzp2,
+    Trn1,
+    Trn2,
+    Zip1,
+    Zip2,
+    Ext,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,8 +637,91 @@ pub enum Instruction {
         element_bits: u8,
         index: u8,
         source_index: u8,
+        scalar: bool,
         rd: u8,
         rn: u8,
+    },
+    VectorAcrossLanes {
+        q: bool,
+        op: VectorAcrossLanesOp,
+        element_bits: u8,
+        rd: u8,
+        rn: u8,
+    },
+    VectorByElement {
+        q: bool,
+        scalar: bool,
+        op: VectorByElementOp,
+        element_bits: u8,
+        index: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    VectorMultiple {
+        q: bool,
+        load: bool,
+        rpt: u8,
+        selem: u8,
+        element_bits: u8,
+        wback: bool,
+        rm: u8,
+        rd: u8,
+        rn: u8,
+    },
+    VectorSingle {
+        q: bool,
+        load: bool,
+        replicate: bool,
+        selem: u8,
+        element_bits: u8,
+        index: u8,
+        wback: bool,
+        rm: u8,
+        rd: u8,
+        rn: u8,
+    },
+    Exclusive {
+        size: u8,
+        load: bool,
+        ordered: bool,
+        rs: u8,
+        rn: u8,
+        rt: u8,
+    },
+    AtomicRmw {
+        size: u8,
+        load: bool,
+        acquire_release: bool,
+        swap: bool,
+        rs: u8,
+        rn: u8,
+        rt: u8,
+    },
+    FloatingPointFixedConvert {
+        precision: FpPrecision,
+        sf: bool,
+        op: FpConvertOp,
+        fbits: u8,
+        rd: u8,
+        rn: u8,
+    },
+    VectorPermute {
+        q: bool,
+        op: VectorPermuteOp,
+        element_bits: u8,
+        imm4: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    VectorTable {
+        q: bool,
+        tbx: bool,
+        len: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
     },
     VectorThreeSame {
         q: bool,
@@ -609,6 +736,13 @@ pub enum Instruction {
         op: VectorShiftOp,
         element_bits: u8,
         shift: u8,
+        rd: u8,
+        rn: u8,
+    },
+    VectorTwoRegMisc {
+        q: bool,
+        op: VectorTwoRegMiscOp,
+        element_bits: u8,
         rd: u8,
         rn: u8,
     },
@@ -974,6 +1108,16 @@ fn register_access(size: u32, vector: bool, opc: u32) -> Option<(u8, bool)> {
 }
 
 fn decode_load_store(word: u32) -> Option<Instruction> {
+    match field(word, 29, 24) {
+        0b001100 | 0b001101 => return decode_vector_structure(word),
+        0b001000 => return decode_exclusive(word),
+        0b111000 => {
+            if let Some(instruction) = decode_atomic(word) {
+                return Some(instruction);
+            }
+        }
+        _ => {}
+    }
     let vector = bit(word, 26);
     let rt = reg(word, 0);
     let rn = reg(word, 5);
@@ -1054,6 +1198,7 @@ fn decode_load_store_pair(word: u32) -> Option<Instruction> {
     let load = bit(word, 22);
     let size = match (vector, field(word, 31, 30)) {
         (false, 0b00) => 2,
+        (false, 0b01) => 2,
         (false, 0b10) => 3,
         (true, 0b00) => 2,
         (true, 0b01) => 3,
@@ -1239,8 +1384,10 @@ fn decode_simd_fp(word: u32) -> Option<Instruction> {
     match field(word, 31, 24) {
         0x1e | 0x9e => decode_fp_data_processing(word),
         0x1f => decode_fp_three_source(word),
-        0x0f | 0x2f | 0x4f | 0x6f => {
-            if field(word, 23, 19) == 0 {
+        0x0f | 0x2f | 0x4f | 0x5f | 0x6f => {
+            if bit(word, 23) {
+                decode_vector_by_element(word)
+            } else if field(word, 23, 19) == 0 {
                 decode_vector_immediate(word)
             } else {
                 decode_vector_shift(word)
@@ -1248,9 +1395,15 @@ fn decode_simd_fp(word: u32) -> Option<Instruction> {
         }
         0x0e | 0x2e | 0x4e | 0x5e | 0x6e | 0x7e => {
             if bit(word, 21) {
-                decode_vector_three_same(word)
+                if field(word, 20, 19) == 0 && !bit(word, 10) {
+                    decode_vector_two_reg_misc(word)
+                } else if field(word, 20, 19) == 0b10 && bit(word, 11) && !bit(word, 10) {
+                    decode_vector_across_lanes(word)
+                } else {
+                    decode_vector_three_same(word)
+                }
             } else {
-                decode_vector_copy(word)
+                decode_vector_copy(word).or_else(|| decode_vector_permute(word))
             }
         }
         _ => None,
@@ -1427,6 +1580,55 @@ fn decode_vector_three_same(word: u32) -> Option<Instruction> {
     })
 }
 
+fn decode_vector_two_reg_misc(word: u32) -> Option<Instruction> {
+    // cite: armarm SCVTF_advsimd#Decode
+    // cite: armarm UCVTF_advsimd#Decode
+    // cite: armarm FCVTZS_advsimd_fix#Decode
+    // cite: armarm CMEQ_advsimd_zero#Decode
+    // cite: armarm CMGT_advsimd_zero#Decode
+    // cite: armarm CMLT_advsimd_zero#Decode
+    // cite: armarm XTN_advsimd#Decode
+    // cite: armarm CNT_advsimd#Decode
+    // cite: armarm MVN_advsimd#Decode
+    // cite: armarm NEG_advsimd#Decode
+    // cite: armarm FNEG_advsimd#Decode
+    // cite: armarm REV64_advsimd#Decode
+    // cite: armarm SADDW_advsimd#Decode
+    let q = bit(word, 30);
+    let u = bit(word, 29);
+    let size = field(word, 23, 22) as u8;
+    let op = match (u, field(word, 15, 11)) {
+        (false, 0b11011) => VectorTwoRegMiscOp::Scvtf,
+        (true, 0b11011) => VectorTwoRegMiscOp::Ucvtf,
+        (false, 0b10111) => VectorTwoRegMiscOp::Fcvtzs,
+        (false, 0b10011) => VectorTwoRegMiscOp::CmeqZero,
+        (false, 0b10001) => VectorTwoRegMiscOp::CmgtZero,
+        (false, 0b10101) => VectorTwoRegMiscOp::CmltZero,
+        (false, 0b00101) => VectorTwoRegMiscOp::Xtn,
+        (false, 0b01011) => VectorTwoRegMiscOp::Cnt,
+        (true, 0b01011) => VectorTwoRegMiscOp::Mvn,
+        (true, 0b10111) => VectorTwoRegMiscOp::Neg,
+        (true, 0b11111) => VectorTwoRegMiscOp::Fneg,
+        (false, 0b00001) => VectorTwoRegMiscOp::Rev64,
+        (false, 0b00010) => VectorTwoRegMiscOp::Saddw,
+        _ => return None,
+    };
+    let element_bits = match op {
+        VectorTwoRegMiscOp::Scvtf | VectorTwoRegMiscOp::Ucvtf => 32u8 << size,
+        VectorTwoRegMiscOp::Fcvtzs | VectorTwoRegMiscOp::Fneg => 32u8 << (size - 2),
+        VectorTwoRegMiscOp::Cnt => 8,
+        VectorTwoRegMiscOp::Mvn => 128,
+        _ => 8u8 << size,
+    };
+    Some(Instruction::VectorTwoRegMisc {
+        q,
+        op,
+        element_bits,
+        rd: reg(word, 0),
+        rn: reg(word, 5),
+    })
+}
+
 fn decode_vector_shift(word: u32) -> Option<Instruction> {
     // cite: armarm SSHR_advsimd#Decode
     // cite: armarm USHR_advsimd#Decode
@@ -1487,7 +1689,7 @@ fn decode_vector_copy(word: u32) -> Option<Instruction> {
         (false, 0b000111) => VectorCopyOp::InsGeneral,
         (false, 0b001011) => VectorCopyOp::Smov,
         (false, 0b001111) => VectorCopyOp::Umov,
-        (false, 0b000001) if bit(word, 28) => VectorCopyOp::DupElement,
+        (false, 0b000001) => VectorCopyOp::DupElement,
         (true, _) if !bit(word, 15) && bit(word, 10) => VectorCopyOp::InsElement,
         _ => return None,
     };
@@ -1523,8 +1725,276 @@ fn decode_vector_copy(word: u32) -> Option<Instruction> {
         element_bits,
         index,
         source_index,
+        scalar: bit(word, 28),
         rd: reg(word, 0),
         rn: reg(word, 5),
+    })
+}
+
+fn decode_vector_permute(word: u32) -> Option<Instruction> {
+    // cite: armarm EXT_advsimd#Decode
+    // cite: armarm TBL_advsimd#Decode
+    // cite: armarm TBX_advsimd#Decode
+    // cite: armarm UZP1_advsimd#Decode
+    // cite: armarm UZP2_advsimd#Decode
+    // cite: armarm TRN1_advsimd#Decode
+    // cite: armarm TRN2_advsimd#Decode
+    // cite: armarm ZIP1_advsimd#Decode
+    // cite: armarm ZIP2_advsimd#Decode
+    if bit(word, 21) {
+        return None;
+    }
+    let q = bit(word, 30);
+    let rd = reg(word, 0);
+    let rn = reg(word, 5);
+    let rm = reg(word, 16);
+    if bit(word, 29) {
+        if bit(word, 15) || bit(word, 10) {
+            return None;
+        }
+        let imm4 = field(word, 14, 11) as u8;
+        if !q && imm4 > 7 {
+            return None;
+        }
+        return Some(Instruction::VectorPermute {
+            q,
+            op: VectorPermuteOp::Ext,
+            element_bits: 8,
+            imm4,
+            rd,
+            rn,
+            rm,
+        });
+    }
+    let op = match field(word, 15, 10) {
+        0b000000 => {
+            return Some(Instruction::VectorTable {
+                q,
+                tbx: bit(word, 12),
+                len: field(word, 14, 13) as u8,
+                rd,
+                rn,
+                rm,
+            })
+        }
+        0b000110 => VectorPermuteOp::Uzp1,
+        0b010110 => VectorPermuteOp::Uzp2,
+        0b001010 => VectorPermuteOp::Trn1,
+        0b011010 => VectorPermuteOp::Trn2,
+        0b001110 => VectorPermuteOp::Zip1,
+        0b011110 => VectorPermuteOp::Zip2,
+        _ => return None,
+    };
+    Some(Instruction::VectorPermute {
+        q,
+        op,
+        element_bits: 8u8 << field(word, 23, 22),
+        imm4: 0,
+        rd,
+        rn,
+        rm,
+    })
+}
+
+fn decode_vector_across_lanes(word: u32) -> Option<Instruction> {
+    // cite: armarm SADDLV_advsimd#Decode
+    // cite: armarm UADDLV_advsimd#Decode
+    // cite: armarm SMAXV_advsimd#Decode
+    // cite: armarm UMAXV_advsimd#Decode
+    // cite: armarm ADDV_advsimd#Decode
+    if field(word, 20, 19) != 0b10 || !bit(word, 11) {
+        return None;
+    }
+    let q = bit(word, 30);
+    let size = field(word, 23, 22) as u8;
+    if size == 0b11 || (size == 0b10 && !q) {
+        return None;
+    }
+    let op = match (field(word, 15, 11), bit(word, 29)) {
+        (0b00111, false) => VectorAcrossLanesOp::Saddlv,
+        (0b00111, true) => VectorAcrossLanesOp::Uaddlv,
+        (0b10101, false) => VectorAcrossLanesOp::Smaxv,
+        (0b10101, true) => VectorAcrossLanesOp::Umaxv,
+        (0b10111, false) => VectorAcrossLanesOp::Addv,
+        _ => return None,
+    };
+    Some(Instruction::VectorAcrossLanes {
+        q,
+        op,
+        element_bits: 8u8 << size,
+        rd: reg(word, 0),
+        rn: reg(word, 5),
+    })
+}
+
+fn decode_vector_by_element(word: u32) -> Option<Instruction> {
+    // cite: armarm FMLA_advsimd_elt#Decode
+    // cite: armarm FMLS_advsimd_elt#Decode
+    // cite: armarm FMUL_advsimd_elt#Decode
+    let scalar = bit(word, 28);
+    let q = bit(word, 30);
+    let sz = bit(word, 22);
+    let l = bit(word, 21);
+    let m = bit(word, 20);
+    let h = bit(word, 11);
+    if bit(word, 13) || !bit(word, 12) || bit(word, 10) {
+        return None;
+    }
+    if sz && q {
+        return None;
+    }
+    let index = match (sz, l) {
+        (false, _) => (u8::from(h) << 1) | u8::from(l),
+        (true, false) => u8::from(h),
+        (true, true) => return None,
+    };
+    let op = match field(word, 15, 14) {
+        0b00 => VectorByElementOp::Fmla,
+        0b01 => VectorByElementOp::Fmls,
+        0b10 => VectorByElementOp::Fmul,
+        _ => return None,
+    };
+    Some(Instruction::VectorByElement {
+        q,
+        scalar,
+        op,
+        element_bits: 32u8 << u32::from(sz),
+        index,
+        rd: reg(word, 0),
+        rn: reg(word, 5),
+        rm: (u8::from(m) << 4) | field(word, 19, 16) as u8,
+    })
+}
+
+fn decode_vector_structure(word: u32) -> Option<Instruction> {
+    // cite: armarm LD1_advsimd_mult#Decode
+    // cite: armarm LD1_advsimd_sngl#Decode
+    let q = bit(word, 30);
+    let load = bit(word, 22);
+    let wback = bit(word, 23);
+    let rm = field(word, 20, 16) as u8;
+    let rd = reg(word, 0);
+    let rn = reg(word, 5);
+    if bit(word, 24) {
+        let opcode = field(word, 15, 13) as u8;
+        let s = bit(word, 12);
+        let size = field(word, 11, 10) as u8;
+        let selem = (((opcode & 1) << 1) | u8::from(bit(word, 21))) + 1;
+        let (element_bits, index, replicate) = match (opcode >> 1) & 0b11 {
+            0b11 => {
+                if !load || s {
+                    return None;
+                }
+                (8u8 << size, 0u8, true)
+            }
+            0b00 => (8, (u8::from(q) << 3) | (u8::from(s) << 2) | size, false),
+            0b01 => {
+                if size & 1 != 0 {
+                    return None;
+                }
+                (
+                    16,
+                    (u8::from(q) << 2) | (u8::from(s) << 1) | (size >> 1),
+                    false,
+                )
+            }
+            0b10 => {
+                if size & 0b10 != 0 {
+                    return None;
+                }
+                if size & 1 == 0 {
+                    (32, (u8::from(q) << 1) | u8::from(s), false)
+                } else {
+                    if s {
+                        return None;
+                    }
+                    (64, u8::from(q), false)
+                }
+            }
+            _ => return None,
+        };
+        return Some(Instruction::VectorSingle {
+            q,
+            load,
+            replicate,
+            selem,
+            element_bits,
+            index,
+            wback,
+            rm,
+            rd,
+            rn,
+        });
+    }
+    let (rpt, selem) = match field(word, 15, 12) {
+        0b0010 => (4u8, 1u8),
+        0b0110 => (3, 1),
+        0b1010 => (2, 1),
+        0b0111 => (1, 1),
+        0b1000 => (1, 2),
+        0b0100 => (1, 3),
+        0b0000 => (1, 4),
+        _ => return None,
+    };
+    Some(Instruction::VectorMultiple {
+        q,
+        load,
+        rpt,
+        selem,
+        element_bits: 8u8 << field(word, 11, 10),
+        wback,
+        rm,
+        rd,
+        rn,
+    })
+}
+
+fn decode_exclusive(word: u32) -> Option<Instruction> {
+    // cite: armarm LDAR_gen#Decode
+    // cite: armarm STLR_gen#Decode
+    // cite: armarm LDXR_gen#Decode
+    // cite: armarm STXR_gen#Decode
+    let ordered = bit(word, 23);
+    let o0 = field(word, 15, 10);
+    if bit(word, 21) {
+        return None;
+    }
+    if ordered {
+        if o0 != 0b111111 {
+            return None;
+        }
+    } else if o0 != 0b111111 && o0 != 0b011111 {
+        return None;
+    }
+    Some(Instruction::Exclusive {
+        size: field(word, 31, 30) as u8,
+        load: bit(word, 22),
+        ordered,
+        rs: field(word, 20, 16) as u8,
+        rn: reg(word, 5),
+        rt: reg(word, 0),
+    })
+}
+
+fn decode_atomic(word: u32) -> Option<Instruction> {
+    // cite: armarm LDADD_gen#Decode
+    // cite: armarm SWP_gen#Decode
+    if !bit(word, 21) || field(word, 11, 10) != 0 {
+        return None;
+    }
+    let swap = match field(word, 15, 10) {
+        0b000000 => false,
+        0b100000 => true,
+        _ => return None,
+    };
+    Some(Instruction::AtomicRmw {
+        size: field(word, 31, 30) as u8,
+        load: bit(word, 22),
+        acquire_release: bit(word, 23),
+        swap,
+        rs: field(word, 20, 16) as u8,
+        rn: reg(word, 5),
+        rt: reg(word, 0),
     })
 }
 
@@ -1583,7 +2053,29 @@ fn decode_vector_immediate(word: u32) -> Option<Instruction> {
 fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
     let precision = fp_precision(field(word, 23, 22))?;
     if !bit(word, 21) {
-        return None;
+        // cite: armarm SCVTF_scalar#FixedToFP
+        // cite: armarm UCVTF_scalar#FixedToFP
+        // cite: armarm FCVTZS_scalar#FPToFixed
+        // cite: armarm FCVTZU_scalar#FPToFixed
+        let scale = field(word, 15, 10) as u8;
+        if field(word, 20, 19) != 0 || scale == 0 {
+            return None;
+        }
+        let op = match field(word, 18, 16) {
+            0b000 => FpConvertOp::Fcvtzs,
+            0b001 => FpConvertOp::Fcvtzu,
+            0b010 => FpConvertOp::Scvtf,
+            0b011 => FpConvertOp::Ucvtf,
+            _ => return None,
+        };
+        return Some(Instruction::FloatingPointFixedConvert {
+            precision,
+            sf: bit(word, 31),
+            op,
+            fbits: 64 - scale,
+            rd: reg(word, 0),
+            rn: reg(word, 5),
+        });
     }
     let rd = reg(word, 0);
     let rn = reg(word, 5);
