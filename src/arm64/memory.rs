@@ -1,6 +1,6 @@
 use std::fmt;
 
-// cite: bionic mman.h#PROT_READ, PROT_WRITE, PROT_EXEC
+// cite: bionic mman-common.h#PROT_READ, PROT_WRITE, PROT_EXEC
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permissions {

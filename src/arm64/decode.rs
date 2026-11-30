@@ -811,9 +811,17 @@ fn decode_branch_register(word: u32) -> Option<Instruction> {
     })
 }
 
-// cite: armarm LDRSB_imm#SignExtend, LDRSH_imm#SignExtend, LDRSW_imm#SignExtend, PRFM_imm#Prefetch
-// cite: armarm LDRSB_unsigned#SignExtend, LDRSH_unsigned#SignExtend, LDRSW_unsigned#SignExtend
-// cite: armarm LDRSB_reg#SignExtend, LDRSH_reg#SignExtend, LDRSW_reg#SignExtend, PRFM_reg#Prefetch
+// cite: armarm LDRSB_imm#SignExtend
+// cite: armarm LDRSH_imm#SignExtend
+// cite: armarm LDRSW_imm#SignExtend
+// cite: armarm PRFM_imm#Prefetch
+// cite: armarm LDRSB_unsigned#SignExtend
+// cite: armarm LDRSH_unsigned#SignExtend
+// cite: armarm LDRSW_unsigned#SignExtend
+// cite: armarm LDRSB_reg#SignExtend
+// cite: armarm LDRSH_reg#SignExtend
+// cite: armarm LDRSW_reg#SignExtend
+// cite: armarm PRFM_reg#Prefetch
 fn register_access(size: u32, vector: bool, opc: u32) -> Option<(u8, bool)> {
     let size = size as u8;
     match (vector, opc) {
@@ -1106,10 +1114,18 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
     let rn = reg(word, 5);
     let rm = reg(word, 16);
     if field(word, 14, 10) == 0b10000 {
-        // cite: armarm FMOV_scalar#Operation, FABS_scalar#Operation, FNEG_scalar#Operation
-        // cite: armarm FSQRT_scalar#FPSqrt, FCVT_scalar#FPConvert, FRINTN_scalar#FPRoundInt
-        // cite: armarm FRINTP_scalar#FPRoundInt, FRINTM_scalar#FPRoundInt, FRINTZ_scalar#FPRoundInt
-        // cite: armarm FRINTA_scalar#FPRoundInt, FRINTX_scalar#FPRoundInt, FRINTI_scalar#FPRoundInt
+        // cite: armarm FMOV_scalar#Operation
+        // cite: armarm FABS_scalar#Operation
+        // cite: armarm FNEG_scalar#Operation
+        // cite: armarm FSQRT_scalar#FPSqrt
+        // cite: armarm FCVT_scalar#FPConvert
+        // cite: armarm FRINTN_scalar#FPRoundInt
+        // cite: armarm FRINTP_scalar#FPRoundInt
+        // cite: armarm FRINTM_scalar#FPRoundInt
+        // cite: armarm FRINTZ_scalar#FPRoundInt
+        // cite: armarm FRINTA_scalar#FPRoundInt
+        // cite: armarm FRINTX_scalar#FPRoundInt
+        // cite: armarm FRINTI_scalar#FPRoundInt
         let op = match field(word, 20, 15) {
             0b000000 => FpOneSourceOp::Fmov,
             0b000001 => FpOneSourceOp::Fabs,
@@ -1142,9 +1158,15 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
     }
     match field(word, 11, 10) {
         0b10 => {
-            // cite: armarm FMUL_scalar#FPMul, FDIV_scalar#FPDiv, FADD_scalar#FPAdd, FSUB_scalar#FPSub
-            // cite: armarm FMAX_scalar#FPMax, FMIN_scalar#FPMin, FMAXNM_scalar#FPMaxNum
-            // cite: armarm FMINNM_scalar#FPMinNum, FNMUL_scalar#FPMul
+            // cite: armarm FMUL_scalar#FPMul
+            // cite: armarm FDIV_scalar#FPDiv
+            // cite: armarm FADD_scalar#FPAdd
+            // cite: armarm FSUB_scalar#FPSub
+            // cite: armarm FMAX_scalar#FPMax
+            // cite: armarm FMIN_scalar#FPMin
+            // cite: armarm FMAXNM_scalar#FPMaxNum
+            // cite: armarm FMINNM_scalar#FPMinNum
+            // cite: armarm FNMUL_scalar#FPMul
             let op = match field(word, 15, 12) {
                 0b0000 => FpTwoSourceOp::Fmul,
                 0b0001 => FpTwoSourceOp::Fdiv,
@@ -1166,7 +1188,8 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
             })
         }
         0b00 => {
-            // cite: armarm FCMP_scalar#FPCompare, FCMPE_scalar#FPCompare
+            // cite: armarm FCMP_scalar#FPCompare
+            // cite: armarm FCMPE_scalar#FPCompare
             if field(word, 15, 12) != 0b0010 || field(word, 2, 0) != 0 {
                 return None;
             }
@@ -1182,7 +1205,8 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
             })
         }
         0b01 => {
-            // cite: armarm FCCMP_scalar#FPConditionalCompare, FCCMPE_scalar#FPConditionalCompare
+            // cite: armarm FCCMP_scalar#FPConditionalCompare
+            // cite: armarm FCCMPE_scalar#FPConditionalCompare
             Some(Instruction::FloatingPointConditionalCompare {
                 precision,
                 signal: bit(word, 4),
@@ -1207,8 +1231,10 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
 }
 
 fn decode_fp_three_source(word: u32) -> Option<Instruction> {
-    // cite: armarm FMADD_scalar#FPMulAdd, FMSUB_scalar#FPMulAdd
-    // cite: armarm FNMADD_scalar#FPMulAdd, FNMSUB_scalar#FPMulAdd
+    // cite: armarm FMADD_scalar#FPMulAdd
+    // cite: armarm FMSUB_scalar#FPMulAdd
+    // cite: armarm FNMADD_scalar#FPMulAdd
+    // cite: armarm FNMSUB_scalar#FPMulAdd
     let precision = fp_precision(field(word, 23, 22))?;
     let op = match (bit(word, 21), bit(word, 15)) {
         (false, false) => FpThreeSourceOp::Fmadd,
@@ -2204,8 +2230,11 @@ mod tests {
 
     #[test]
     fn unallocated_signed_load_and_vector_encodings_stay_undecoded_per_armarm() {
-        // cite: armarm LDRSB_imm#SignExtend, LDRSH_imm#SignExtend, LDRSW_imm#SignExtend
-        // cite: armarm LDR_unsigned#Mem, STR_unsigned#Mem
+        // cite: armarm LDRSB_imm#SignExtend
+        // cite: armarm LDRSH_imm#SignExtend
+        // cite: armarm LDRSW_imm#SignExtend
+        // cite: armarm LDR_unsigned#Mem
+        // cite: armarm STR_unsigned#Mem
         assert_eq!(decode(0xb8c00040), None);
         assert_eq!(decode(0xf8c00040), None);
         assert_eq!(decode(0xb9c00040), None);

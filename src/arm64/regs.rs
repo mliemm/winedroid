@@ -1,7 +1,6 @@
 use crate::arm64::{REGISTER_COUNT, VECTOR_REGISTER_COUNT};
 
-// cite: bionic ptrace.h#user_pt_regs, user_fpsimd_state
-// cite: bionic ptrace.h#PSR_V_BIT, PSR_C_BIT, PSR_Z_BIT, PSR_N_BIT
+// cite: bionic ptrace.h#user_pt_regs, user_fpsimd_state, PSR_V_BIT, PSR_C_BIT, PSR_Z_BIT, PSR_N_BIT
 // cite: bionic sigcontext.h#sigcontext, fpsimd_context
 
 pub const NZCV_V: u32 = 0x1000_0000;

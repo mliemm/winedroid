@@ -242,9 +242,17 @@ impl<'a> Interpreter<'a> {
         rt: u8,
         address: u64,
     ) -> Result<(), StopReason> {
-        // cite: armarm LDRSB_imm#SignExtend, LDRSH_imm#SignExtend, LDRSW_imm#SignExtend, PRFM_imm#Prefetch
-        // cite: armarm LDRSB_unsigned#SignExtend, LDRSH_unsigned#SignExtend, LDRSW_unsigned#SignExtend
-        // cite: armarm LDRSB_reg#SignExtend, LDRSH_reg#SignExtend, LDRSW_reg#SignExtend, PRFM_reg#Prefetch
+        // cite: armarm LDRSB_imm#SignExtend
+        // cite: armarm LDRSH_imm#SignExtend
+        // cite: armarm LDRSW_imm#SignExtend
+        // cite: armarm PRFM_imm#Prefetch
+        // cite: armarm LDRSB_unsigned#SignExtend
+        // cite: armarm LDRSH_unsigned#SignExtend
+        // cite: armarm LDRSW_unsigned#SignExtend
+        // cite: armarm LDRSB_reg#SignExtend
+        // cite: armarm LDRSH_reg#SignExtend
+        // cite: armarm LDRSW_reg#SignExtend
+        // cite: armarm PRFM_reg#Prefetch
         let opc = (self.word >> 22) & 0b11;
         if !load && opc & 0b10 == 0 {
             return self.store(address, size, self.registers.read(rt));

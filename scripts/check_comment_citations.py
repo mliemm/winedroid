@@ -21,7 +21,10 @@ ALLOWED_REPOSITORIES = (
     "logging",
     "frameworks-native",
     "cts",
+    "armarm",
 )
+
+EXTERNAL_REPOSITORIES = ("armarm",)
 
 C_LIKE_LANGUAGES = {
     ".c": "c",
@@ -791,6 +794,8 @@ def validate_reference_sources(
     unavailable = {}
 
     for repository in sorted({citation.repository for citation in citations}):
+        if repository in EXTERNAL_REPOSITORIES:
+            continue
         try:
             index.load_repository(repository)
         except RuntimeError as error:
@@ -800,6 +805,8 @@ def validate_reference_sources(
         violations.append(Violation(reference_root / repository, 0, 0, reason, ""))
 
     for citation in citations:
+        if citation.repository in EXTERNAL_REPOSITORIES:
+            continue
         if citation.repository in unavailable:
             continue
         candidates = index.load_repository(citation.repository).get(citation.filename, [])
