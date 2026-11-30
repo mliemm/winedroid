@@ -205,6 +205,24 @@ pub enum FpPrecision {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpConvertOp {
+    Fcvtns,
+    Fcvtnu,
+    Fcvtas,
+    Fcvtau,
+    Fcvtps,
+    Fcvtpu,
+    Fcvtms,
+    Fcvtmu,
+    Fcvtzs,
+    Fcvtzu,
+    Scvtf,
+    Ucvtf,
+    FmovToGeneral,
+    FmovFromGeneral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpTwoSourceOp {
     Fmul,
     Fdiv,
@@ -482,6 +500,13 @@ pub enum Instruction {
         rn: u8,
         rm: u8,
         ra: u8,
+    },
+    FloatingPointConvert {
+        precision: FpPrecision,
+        sf: bool,
+        op: FpConvertOp,
+        rd: u8,
+        rn: u8,
     },
 }
 
@@ -1099,7 +1124,7 @@ fn fp_precision(bits: u32) -> Option<FpPrecision> {
 
 fn decode_simd_fp(word: u32) -> Option<Instruction> {
     match field(word, 31, 24) {
-        0x1e => decode_fp_data_processing(word),
+        0x1e | 0x9e => decode_fp_data_processing(word),
         0x1f => decode_fp_three_source(word),
         _ => None,
     }
@@ -1113,6 +1138,60 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
     let rd = reg(word, 0);
     let rn = reg(word, 5);
     let rm = reg(word, 16);
+    if field(word, 14, 10) == 0b00000 {
+        // cite: armarm FCVTNS_scalar#FPToFixed
+        // cite: armarm FCVTNU_scalar#FPToFixed
+        // cite: armarm FCVTAS_scalar#FPToFixed
+        // cite: armarm FCVTAU_scalar#FPToFixed
+        // cite: armarm FCVTPS_scalar#FPToFixed
+        // cite: armarm FCVTPU_scalar#FPToFixed
+        // cite: armarm FCVTMS_scalar#FPToFixed
+        // cite: armarm FCVTMU_scalar#FPToFixed
+        // cite: armarm FCVTZS_scalar#FPToFixed
+        // cite: armarm FCVTZU_scalar#FPToFixed
+        // cite: armarm SCVTF_scalar#FixedToFP
+        // cite: armarm UCVTF_scalar#FixedToFP
+        // cite: armarm FMOV_32Float#Operation
+        // cite: armarm FMOV_64Float#Operation
+        if bit(word, 15) {
+            return None;
+        }
+        let op = match (field(word, 18, 16), field(word, 20, 19)) {
+            (0b000, 0b00) => FpConvertOp::Fcvtns,
+            (0b000, 0b01) => FpConvertOp::Fcvtps,
+            (0b000, 0b10) => FpConvertOp::Fcvtms,
+            (0b000, 0b11) => FpConvertOp::Fcvtzs,
+            (0b001, 0b00) => FpConvertOp::Fcvtnu,
+            (0b001, 0b01) => FpConvertOp::Fcvtpu,
+            (0b001, 0b10) => FpConvertOp::Fcvtmu,
+            (0b001, 0b11) => FpConvertOp::Fcvtzu,
+            (0b010, 0b00) => FpConvertOp::Scvtf,
+            (0b011, 0b00) => FpConvertOp::Ucvtf,
+            (0b100, 0b00) => FpConvertOp::Fcvtas,
+            (0b101, 0b00) => FpConvertOp::Fcvtau,
+            (0b110, 0b00) => FpConvertOp::FmovToGeneral,
+            (0b111, 0b00) => FpConvertOp::FmovFromGeneral,
+            _ => return None,
+        };
+        let sf = bit(word, 31);
+        if matches!(
+            op,
+            FpConvertOp::FmovToGeneral | FpConvertOp::FmovFromGeneral
+        ) && sf != matches!(precision, FpPrecision::Double)
+        {
+            return None;
+        }
+        return Some(Instruction::FloatingPointConvert {
+            precision,
+            sf,
+            op,
+            rd,
+            rn,
+        });
+    }
+    if bit(word, 31) {
+        return None;
+    }
     if field(word, 14, 10) == 0b10000 {
         // cite: armarm FMOV_scalar#Operation
         // cite: armarm FABS_scalar#Operation
@@ -1914,6 +1993,94 @@ mod tests {
                 rm: 0
             }
         );
+    }
+
+    #[test]
+    fn decodes_fcvtns_w0_s1_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e200020),
+            Instruction::FloatingPointConvert {
+                precision: FpPrecision::Single,
+                sf: false,
+                op: FpConvertOp::Fcvtns,
+                rd: 0,
+                rn: 1
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fcvtzs_w0_s1_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e380020),
+            Instruction::FloatingPointConvert {
+                precision: FpPrecision::Single,
+                sf: false,
+                op: FpConvertOp::Fcvtzs,
+                rd: 0,
+                rn: 1
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_scvtf_s0_w1_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e220020),
+            Instruction::FloatingPointConvert {
+                precision: FpPrecision::Single,
+                sf: false,
+                op: FpConvertOp::Scvtf,
+                rd: 0,
+                rn: 1
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmov_w0_s1_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e260020),
+            Instruction::FloatingPointConvert {
+                precision: FpPrecision::Single,
+                sf: false,
+                op: FpConvertOp::FmovToGeneral,
+                rd: 0,
+                rn: 1
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmov_x0_d1_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x9e660020),
+            Instruction::FloatingPointConvert {
+                precision: FpPrecision::Double,
+                sf: true,
+                op: FpConvertOp::FmovToGeneral,
+                rd: 0,
+                rn: 1
+            }
+        );
+    }
+
+    #[test]
+    fn unallocated_conversion_encodings_stay_undecoded_per_armarm() {
+        assert_eq!(decode(0x1e208020), None);
+        assert_eq!(decode(0x1e248020), None);
+        assert_eq!(decode(0x1e268020), None);
+        assert_eq!(decode(0x9e260020), None);
+        assert_eq!(decode(0x1e670020), None);
+        assert_eq!(decode(0x1ea00020), None);
+        assert_eq!(decode(0x9e204020), None);
+        assert_eq!(decode(0x9e20c020), None);
+        assert_eq!(decode(0x9e210c20), None);
+        assert_eq!(decode(0x9e228820), None);
+        assert_eq!(decode(0x9e212010), None);
+        assert_eq!(decode(0x9e210410), None);
+        assert_eq!(decode(0x9e622820), None);
+        assert_eq!(decode(0x9f000000), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::arm64::decode::{
-    decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, FpOneSourceOp, FpPrecision,
-    FpThreeSourceOp, FpTwoSourceOp, IndexMode, Instruction, LogicalOp, MoveWideOp, OneSourceOp,
-    Shift, SystemOp, ThreeSourceOp, TwoSourceOp,
+    decode, BitfieldOp, CondSelectOp, Condition, ExceptionOp, FpConvertOp, FpOneSourceOp,
+    FpPrecision, FpThreeSourceOp, FpTwoSourceOp, IndexMode, Instruction, LogicalOp, MoveWideOp,
+    OneSourceOp, Shift, SystemOp, ThreeSourceOp, TwoSourceOp,
 };
 use crate::arm64::memory::{AddressSpace, Fault};
 use crate::arm64::regs::Registers;
@@ -203,6 +203,83 @@ impl<'a> Interpreter<'a> {
             ),
         };
         self.registers.write_vector(rd, result);
+    }
+
+    fn fp_convert(&mut self, precision: FpPrecision, sf: bool, op: FpConvertOp, rd: u8, rn: u8) {
+        let bits = self.registers.read_vector(rn);
+        let value = match precision {
+            FpPrecision::Single => f64::from(f32::from_bits(bits as u32)),
+            FpPrecision::Double => f64::from_bits(bits as u64),
+        };
+        let raw = self.registers.read(rn);
+        let integer = if sf { raw } else { u64::from(raw as u32) };
+        let signed = if sf {
+            raw as i64
+        } else {
+            i64::from(raw as u32 as i32)
+        };
+        match op {
+            FpConvertOp::Fcvtns => {
+                let result = fp_to_signed(value.round_ties_even(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtnu => {
+                let result = fp_to_unsigned(value.round_ties_even(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtas => {
+                let result = fp_to_signed(value.round(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtau => {
+                let result = fp_to_unsigned(value.round(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtps => {
+                let result = fp_to_signed(value.ceil(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtpu => {
+                let result = fp_to_unsigned(value.ceil(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtms => {
+                let result = fp_to_signed(value.floor(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtmu => {
+                let result = fp_to_unsigned(value.floor(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtzs => {
+                let result = fp_to_signed(value.trunc(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Fcvtzu => {
+                let result = fp_to_unsigned(value.trunc(), sf);
+                self.registers.write(rd, result);
+            }
+            FpConvertOp::Scvtf => {
+                self.write_fp(rd, precision, signed as f64);
+            }
+            FpConvertOp::Ucvtf => {
+                self.write_fp(rd, precision, integer as f64);
+            }
+            FpConvertOp::FmovToGeneral => {
+                let mask = match precision {
+                    FpPrecision::Single => u128::from(u32::MAX),
+                    FpPrecision::Double => u128::from(u64::MAX),
+                };
+                self.registers.write(rd, (bits & mask) as u64);
+            }
+            FpConvertOp::FmovFromGeneral => {
+                let mask = match precision {
+                    FpPrecision::Single => u128::from(u32::MAX),
+                    FpPrecision::Double => u128::from(u64::MAX),
+                };
+                self.registers.write_vector(rd, u128::from(integer) & mask);
+            }
+        }
     }
 
     fn branch_to(&mut self, target: u64) -> Result<(), StopReason> {
@@ -601,6 +678,13 @@ impl<'a> Interpreter<'a> {
                 rm,
                 ra,
             } => self.fp_three_source(precision, op, rd, rn, rm, ra),
+            Instruction::FloatingPointConvert {
+                precision,
+                sf,
+                op,
+                rd,
+                rn,
+            } => self.fp_convert(precision, sf, op, rd, rn),
             Instruction::LoadStoreUnsignedOffset {
                 size,
                 vector,
@@ -1122,6 +1206,36 @@ fn fp_one_source_f64(op: FpOneSourceOp, n: f64) -> f64 {
         FpOneSourceOp::Frinti => n.round_ties_even(),
         FpOneSourceOp::FcvtToDouble | FpOneSourceOp::FcvtToSingle => n,
     }
+}
+
+fn fp_to_signed(value: f64, sf: bool) -> u64 {
+    if value.is_nan() {
+        return 0;
+    }
+    let bits = width(sf);
+    let min = -(1i128 << (bits - 1));
+    let max = (1i128 << (bits - 1)) - 1;
+    if value <= min as f64 {
+        return truncate_to(min as i64 as u64, sf);
+    }
+    if value >= max as f64 {
+        return truncate_to(max as i64 as u64, sf);
+    }
+    truncate_to(value as i128 as i64 as u64, sf)
+}
+
+fn fp_to_unsigned(value: f64, sf: bool) -> u64 {
+    if value.is_nan() {
+        return 0;
+    }
+    let max = (1i128 << width(sf)) - 1;
+    if value <= 0.0 {
+        return 0;
+    }
+    if value >= max as f64 {
+        return truncate_to(max as u64, sf);
+    }
+    truncate_to(value as i128 as u64, sf)
 }
 
 fn fp_three_source_f32(op: FpThreeSourceOp, n: f32, m: f32, a: f32) -> f32 {
@@ -2888,6 +3002,247 @@ mod tests {
             };
             run(it, 0x1e622820, add).unwrap();
             assert_eq!(f64::from_bits(it.registers.read_vector(0) as u64), 3.75);
+        });
+    }
+
+    fn convert(precision: FpPrecision, sf: bool, op: FpConvertOp) -> Instruction {
+        Instruction::FloatingPointConvert {
+            precision,
+            sf,
+            op,
+            rd: 0,
+            rn: 1,
+        }
+    }
+
+    #[test]
+    fn fcvtns_rounds_ties_to_even() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(2.5f32.to_bits()));
+            run(
+                it,
+                0x1e200020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtns),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 2);
+        });
+    }
+
+    #[test]
+    fn fcvtas_rounds_ties_away_from_zero() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(2.5f32.to_bits()));
+            run(
+                it,
+                0x1e240020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtas),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 3);
+        });
+    }
+
+    #[test]
+    fn fcvtzs_truncates_toward_zero() {
+        with(|it| {
+            it.registers
+                .write_vector(1, u128::from((-2.7f32).to_bits()));
+            run(
+                it,
+                0x1e380020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtzs),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], u64::from((-2i32) as u32));
+        });
+    }
+
+    #[test]
+    fn fcvtms_rounds_toward_negative_infinity() {
+        with(|it| {
+            it.registers
+                .write_vector(1, u128::from((-2.5f32).to_bits()));
+            run(
+                it,
+                0x1e300020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtms),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], u64::from((-3i32) as u32));
+        });
+    }
+
+    #[test]
+    fn fcvtps_rounds_toward_positive_infinity() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(2.1f32.to_bits()));
+            run(
+                it,
+                0x1e280020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtps),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 3);
+        });
+    }
+
+    #[test]
+    fn fcvtns_saturates_above_the_signed_range() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(1e10f32.to_bits()));
+            run(
+                it,
+                0x1e200020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtns),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 0x7fff_ffff);
+        });
+    }
+
+    #[test]
+    fn fcvtnu_saturates_above_the_unsigned_range() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(1e10f32.to_bits()));
+            run(
+                it,
+                0x1e210020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtnu),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 0xffff_ffff);
+        });
+    }
+
+    #[test]
+    fn fcvtzu_saturates_a_negative_value_to_zero() {
+        with(|it| {
+            it.registers
+                .write_vector(1, u128::from((-1.0f32).to_bits()));
+            run(
+                it,
+                0x1e390020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtzu),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 0);
+        });
+    }
+
+    #[test]
+    fn fcvtns_returns_zero_for_a_nan() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(0x7fc0_0000u32));
+            run(
+                it,
+                0x1e200020,
+                convert(FpPrecision::Single, false, FpConvertOp::Fcvtns),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 0);
+        });
+    }
+
+    #[test]
+    fn fcvtns_keeps_the_full_doubleword_when_sf_is_set() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(1e10f64.to_bits()));
+            run(
+                it,
+                0x9e200020,
+                convert(FpPrecision::Double, true, FpConvertOp::Fcvtns),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 10_000_000_000);
+        });
+    }
+
+    #[test]
+    fn scvtf_converts_a_signed_word() {
+        with(|it| {
+            it.registers.x[1] = u64::from((-3i32) as u32);
+            run(
+                it,
+                0x1e220020,
+                convert(FpPrecision::Single, false, FpConvertOp::Scvtf),
+            )
+            .unwrap();
+            assert_eq!(f32::from_bits(it.registers.read_vector(0) as u32), -3.0);
+        });
+    }
+
+    #[test]
+    fn ucvtf_converts_an_unsigned_word() {
+        with(|it| {
+            it.registers.x[1] = 0xffff_ffff;
+            run(
+                it,
+                0x1e230020,
+                convert(FpPrecision::Single, false, FpConvertOp::Ucvtf),
+            )
+            .unwrap();
+            assert_eq!(
+                f32::from_bits(it.registers.read_vector(0) as u32),
+                4_294_967_295.0
+            );
+        });
+    }
+
+    #[test]
+    fn scvtf_double_converts_a_signed_doubleword() {
+        with(|it| {
+            it.registers.x[1] = (-3i64) as u64;
+            run(
+                it,
+                0x9e620020,
+                convert(FpPrecision::Double, true, FpConvertOp::Scvtf),
+            )
+            .unwrap();
+            assert_eq!(f64::from_bits(it.registers.read_vector(0) as u64), -3.0);
+        });
+    }
+
+    #[test]
+    fn fmov_to_general_copies_the_single_bits() {
+        with(|it| {
+            it.registers.write_vector(1, u128::from(0x7f80_0001u32));
+            run(
+                it,
+                0x1e260020,
+                convert(FpPrecision::Single, false, FpConvertOp::FmovToGeneral),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 0x7f80_0001);
+        });
+    }
+
+    #[test]
+    fn fmov_from_general_copies_the_word_bits() {
+        with(|it| {
+            it.registers.x[1] = 0x7f80_0001;
+            run(
+                it,
+                0x1e270020,
+                convert(FpPrecision::Single, false, FpConvertOp::FmovFromGeneral),
+            )
+            .unwrap();
+            assert_eq!(it.registers.read_vector(0), u128::from(0x7f80_0001u32));
+        });
+    }
+
+    #[test]
+    fn fmov_to_general_double_copies_the_double_bits() {
+        with(|it| {
+            it.registers
+                .write_vector(1, u128::from(0x7ff0_0000_0000_0001u64));
+            run(
+                it,
+                0x9e660020,
+                convert(FpPrecision::Double, true, FpConvertOp::FmovToGeneral),
+            )
+            .unwrap();
+            assert_eq!(it.registers.x[0], 0x7ff0_0000_0000_0001);
         });
     }
 }
