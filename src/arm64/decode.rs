@@ -1267,7 +1267,7 @@ fn decode_fp_data_processing(word: u32) -> Option<Instruction> {
     if bit(word, 31) {
         return None;
     }
-    if field(word, 14, 10) == 0b00100 {
+    if field(word, 12, 10) == 0b100 {
         // cite: armarm FMOV_float_imm#VFPExpandImm
         if field(word, 9, 5) != 0 {
             return None;
@@ -2159,6 +2159,18 @@ mod tests {
                 precision: FpPrecision::Single,
                 rd: 11,
                 imm8: 0x70
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_fmov_s4_immediate_with_an_odd_imm8_from_libwmmt_text() {
+        assert_eq!(
+            libwmmt(0x1e273004),
+            Instruction::FloatingPointImmediate {
+                precision: FpPrecision::Single,
+                rd: 4,
+                imm8: 0x39
             }
         );
     }
