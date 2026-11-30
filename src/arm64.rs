@@ -178,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_at_least_98_percent_of_the_libwmmt_text_section() {
+    fn decodes_every_word_of_the_libwmmt_text_section() {
         let Some(data) = fixture() else {
             return;
         };
@@ -199,10 +199,7 @@ mod tests {
             "arm64 coverage: {decoded} of {total} words decoded, {} undecoded",
             total - decoded
         );
-        assert!(
-            decoded * 100 >= total * 98,
-            "decoded {decoded} of {total} words, below the 98 percent floor"
-        );
+        assert_eq!(decoded, total, "decoded {decoded} of {total} words");
     }
 
     #[test]
