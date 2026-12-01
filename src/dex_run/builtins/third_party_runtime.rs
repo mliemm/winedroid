@@ -4,8 +4,12 @@ impl DexProgram {
     pub(super) fn invoke_third_party_runtime_builtin(
         &self,
         method: &DexMethodId,
-        _invocation: Option<&DexInvocation>,
+        invocation: Option<&DexInvocation>,
     ) -> Option<DexExecutionResult> {
+        if let Some(result) = self.invoke_keva_builtin(method, invocation) {
+            return Some(result);
+        }
+
         if method.matches_builtin_signature(
             "Lcom/google/firebase/analytics/FirebaseAnalytics;",
             "getInstance",

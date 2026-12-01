@@ -2257,6 +2257,22 @@ impl DexProgram {
                 return Ok(result);
             }
 
+            if let Some(arguments) = initial_arguments {
+                let invocation = DexInvocation {
+                    kind: DexInvokeKind::Virtual,
+                    range: false,
+                    method_index: 0,
+                    argument_registers: Default::default(),
+                    arguments: arguments.iter().cloned().collect(),
+                };
+                if let Some(result) =
+                    self.invoke_builtin_method(&resolved.method, Some(&invocation))
+                {
+                    trace_method_result(depth, resolved, &result);
+                    return Ok(result);
+                }
+            }
+
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             if resolved.encoded_method.access_flags & DEX_ACC_NATIVE != 0 {
                 return self.execute_registered_native(
