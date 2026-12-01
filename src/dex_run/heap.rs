@@ -294,6 +294,16 @@ impl DexProgram {
             return Some(self.application_value());
         }
 
+        // cite: frameworks-base ActivityThread.java#mPackages
+        if field.class_descriptor == "Landroid/app/ActivityThread;"
+            && field.name == "mPackages"
+            && field.type_descriptor == "Landroid/util/ArrayMap;"
+        {
+            return Some(DexValue::Reference(std::rc::Rc::from(
+                "Landroid/util/ArrayMap;.bootstrap",
+            )));
+        }
+
         if field.class_descriptor == "Landroid/content/pm/ApplicationInfo;"
             && field.type_descriptor == "Ljava/lang/String;"
             && matches!(object, DexValue::Reference(name) if name.as_ref() == "Landroid/content/pm/ApplicationInfo;.bootstrap")
