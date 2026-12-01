@@ -142,6 +142,37 @@ impl DexProgram {
             return Some(DexExecutionResult::Void);
         }
 
+        // cite: frameworks-base ActivityThread.java#currentActivityThread
+        if method.class_descriptor == "Landroid/app/ActivityThread;"
+            && method.name == "currentActivityThread"
+            && method.proto.descriptor_is("()Landroid/app/ActivityThread;")
+        {
+            return Some(DexExecutionResult::Value(DexValue::Reference(
+                std::rc::Rc::from("Landroid/app/ActivityThread;:main"),
+            )));
+        }
+
+        // cite: frameworks-base ActivityThread.java#currentPackageName, currentProcessName, getPackageName
+        if method.class_descriptor == "Landroid/app/ActivityThread;"
+            && matches!(
+                method.name.as_str(),
+                "currentPackageName" | "currentProcessName" | "getPackageName"
+            )
+            && method.proto.descriptor_is("()Ljava/lang/String;")
+        {
+            return Some(DexExecutionResult::Value(DexValue::String(
+                std::rc::Rc::from(self.bootstrap_process_name()),
+            )));
+        }
+
+        // cite: frameworks-base ActivityThread.java#currentApplication
+        if method.class_descriptor == "Landroid/app/ActivityThread;"
+            && method.name == "currentApplication"
+            && method.proto.descriptor_is("()Landroid/app/Application;")
+        {
+            return Some(DexExecutionResult::Value(self.application_value()));
+        }
+
         // cite: frameworks-base ActivityManager.java#RunningAppProcessInfo
         if method.class_descriptor == "Landroid/app/ActivityManager$RunningAppProcessInfo;"
             && method.name == "<init>"

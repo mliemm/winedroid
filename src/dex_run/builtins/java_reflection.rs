@@ -663,6 +663,18 @@ impl DexProgram {
         }
 
         if method.class_descriptor == "Ljava/lang/reflect/Field;"
+            && method.name == "set"
+            && method
+                .proto
+                .descriptor_is("(Ljava/lang/Object;Ljava/lang/Object;)V")
+        {
+            let invocation = invocation?;
+            self.reflect_field_set(invocation)?;
+
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Ljava/lang/reflect/Field;"
             && method.name == "getName"
             && method.proto.descriptor_is("()Ljava/lang/String;")
         {

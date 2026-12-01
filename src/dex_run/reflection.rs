@@ -2010,6 +2010,37 @@ impl DexProgram {
         box_reflected_field_value(&field.field, value)
     }
 
+    pub(super) fn reflect_field_set(&self, invocation: &DexInvocation) -> Option<()> {
+        if invocation.arguments.len() != 3 {
+            return None;
+        }
+
+        let field = reflect_field_reference(&invocation.arguments[0])?;
+        let value = invocation.arguments[2].clone();
+        let Some(access_flags) = field.access_flags else {
+            return None;
+        };
+
+        if access_flags & DEX_ACC_STATIC != 0 {
+            self.write_stored_static_field(&field.field, value);
+            return Some(());
+        }
+
+        match &invocation.arguments[1] {
+            DexValue::Object(_) | DexValue::Reference(_) => {}
+            DexValue::Uninitialized
+            | DexValue::Null
+            | DexValue::Int(_)
+            | DexValue::Long(_)
+            | DexValue::Float(_)
+            | DexValue::String(_) => return None,
+        }
+
+        self.write_stored_instance_field(&invocation.arguments[1], &field.field, value);
+
+        Some(())
+    }
+
     pub(super) fn reflect_field_read_value(
         &self,
         field: &ReflectFieldReference,

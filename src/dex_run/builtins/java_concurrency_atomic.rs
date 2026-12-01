@@ -232,6 +232,20 @@ impl DexProgram {
             )));
         }
 
+        if method.class_descriptor == "Ljava/util/concurrent/Executors;"
+            && method.name == "newScheduledThreadPool"
+            && matches!(
+                method.proto.descriptor().as_str(),
+                "(I)Ljava/util/concurrent/ScheduledExecutorService;"
+                    | "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;"
+            )
+        {
+            // cite: libcore Executors.java#newScheduledThreadPool
+            return Some(DexExecutionResult::Value(DexValue::Reference(
+                std::rc::Rc::from("Ljava/util/concurrent/ScheduledExecutorService;.pool"),
+            )));
+        }
+
         if matches!(
             method.class_descriptor.as_str(),
             "Ljava/util/concurrent/Executor;"

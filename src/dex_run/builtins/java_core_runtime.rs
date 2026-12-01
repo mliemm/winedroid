@@ -2545,6 +2545,86 @@ impl DexProgram {
         }
 
         if method.class_descriptor == "Landroid/os/Handler;"
+            && method.name == "<init>"
+            && method
+                .proto
+                .descriptor_is("(Landroid/os/Handler$Callback;)V")
+        {
+            let invocation = invocation?;
+            let handler_only = DexInvocation {
+                arguments: invocation.arguments.iter().take(1).cloned().collect(),
+                ..invocation.clone()
+            };
+            self.initialize_handler(&handler_only)?;
+
+            // cite: frameworks-base Handler.java#Handler, mCallback
+            self.write_stored_instance_field(
+                invocation.arguments.first()?,
+                &DexFieldId {
+                    class_descriptor: "Landroid/os/Handler;".to_owned(),
+                    type_descriptor: "Landroid/os/Handler$Callback;".to_owned(),
+                    name: "mCallback".to_owned(),
+                },
+                invocation.arguments.get(1)?.clone(),
+            );
+
+            return Some(DexExecutionResult::Void);
+        }
+
+        // cite: frameworks-base Handler.java#removeCallbacksAndMessages
+        if method.class_descriptor == "Landroid/os/Handler;"
+            && method.name == "removeCallbacksAndMessages"
+            && method.proto.descriptor_is("(Ljava/lang/Object;)V")
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        // cite: frameworks-base NotificationManager.java#areNotificationsEnabled
+        if method.class_descriptor == "Landroid/app/NotificationManager;"
+            && method.name == "areNotificationsEnabled"
+            && method.proto.descriptor_is("()Z")
+        {
+            return Some(DexExecutionResult::Int(1));
+        }
+
+        if method.class_descriptor == "Lkotlin/jvm/internal/Intrinsics;"
+            && method.name == "checkNotNullParameter"
+            && method
+                .proto
+                .descriptor_is("(Ljava/lang/Object;Ljava/lang/String;)V")
+        {
+            return Some(DexExecutionResult::Void);
+        }
+
+        if method.class_descriptor == "Lkotlin/jvm/internal/Intrinsics;"
+            && matches!(
+                method.name.as_str(),
+                "checkNotNull" | "checkExpressionValueIsNotNull" | "checkNotNullExpressionValue"
+            )
+            && matches!(
+                method.proto.descriptor().as_str(),
+                "(Ljava/lang/Object;)Ljava/lang/Object;"
+                    | "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;"
+            )
+        {
+            let invocation = invocation?;
+            return Some(DexExecutionResult::Value(
+                invocation.arguments.first()?.clone(),
+            ));
+        }
+
+        if method.class_descriptor == "Lkotlin/jvm/internal/Intrinsics;"
+            && method.name == "areEqual"
+            && method
+                .proto
+                .descriptor_is("(Ljava/lang/Object;Ljava/lang/Object;)Z")
+        {
+            let invocation = invocation?;
+            let equal = invocation.arguments.first() == invocation.arguments.get(1);
+            return Some(DexExecutionResult::Int(i32::from(equal)));
+        }
+
+        if method.class_descriptor == "Landroid/os/Handler;"
             && method.name == "createAsync"
             && method
                 .proto

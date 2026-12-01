@@ -183,6 +183,8 @@ pub(super) fn bootstrap_superclass_descriptor(class_descriptor: &str) -> Option<
         | "Ljava/lang/Math;" => Some("Ljava/lang/Object;"),
         // cite: libcore Proxy.java#Proxy
         "Ljava/lang/reflect/Proxy;" => Some("Ljava/lang/Object;"),
+        // cite: frameworks-base ActivityThread.java#ActivityThread
+        "Landroid/app/ActivityThread;" => Some("Ljava/lang/Object;"),
         // cite: frameworks-base HandlerThread.java#HandlerThread
         "Landroid/os/HandlerThread;" => Some("Ljava/lang/Thread;"),
         // cite: frameworks-base ContentProvider.java#ContentProvider
