@@ -192,10 +192,17 @@ impl DexProgram {
     ) -> Option<DexValue> {
         let runtime = self.runtime.borrow();
         match object {
-            DexValue::Object(object) => runtime
-                .instance_fields
-                .object_field(object.id, signature)
-                .cloned(),
+            DexValue::Object(object) => {
+                let fields = &runtime.instance_fields;
+                fields
+                    .object_field(object.id, signature)
+                    .cloned()
+                    .or_else(|| {
+                        let class_descriptor = fields.object_class_descriptor(object.id)?;
+                        let (_, slot) = fields.class_field_slot(class_descriptor, signature)?;
+                        fields.object_field_slot(object.id, slot).cloned()
+                    })
+            }
             DexValue::Reference(reference) => runtime
                 .reference_fields
                 .reference_field(reference, signature)
@@ -223,10 +230,27 @@ impl DexProgram {
         let mut runtime = self.runtime.borrow_mut();
         match object {
             DexValue::Object(object) => {
+                let slot = {
+                    let fields = &runtime.instance_fields;
+                    fields
+                        .object_class_descriptor(object.id)
+                        .and_then(|class_descriptor| {
+                            fields.class_field_slot(class_descriptor, signature)
+                        })
+                        .map(|(_, slot)| slot)
+                };
                 let mut ic = None;
-                runtime
-                    .instance_fields
-                    .set_object_field_cached(object.id, signature, value, &mut ic);
+                runtime.instance_fields.set_object_field_cached(
+                    object.id,
+                    signature,
+                    value.clone(),
+                    &mut ic,
+                );
+                if let Some(slot) = slot {
+                    runtime
+                        .instance_fields
+                        .set_object_field_slot(object.id, slot, value);
+                }
                 true
             }
             DexValue::Reference(reference) => {
@@ -262,6 +286,14 @@ impl DexProgram {
         object: &DexValue,
         field: &DexFieldId,
     ) -> Option<DexValue> {
+        // cite: frameworks-base ActivityThread.java#mInitialApplication
+        if field.class_descriptor == "Landroid/app/ActivityThread;"
+            && field.name == "mInitialApplication"
+            && field.type_descriptor == "Landroid/app/Application;"
+        {
+            return Some(self.application_value());
+        }
+
         if field.class_descriptor == "Landroid/content/pm/ApplicationInfo;"
             && field.type_descriptor == "Ljava/lang/String;"
             && matches!(object, DexValue::Reference(name) if name.as_ref() == "Landroid/content/pm/ApplicationInfo;.bootstrap")

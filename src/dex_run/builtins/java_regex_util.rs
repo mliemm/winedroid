@@ -307,6 +307,16 @@ impl DexProgram {
             return Some(DexExecutionResult::Int(value));
         }
 
+        if method.matches_builtin_signature("Ljava/util/Random;", "nextLong", "()J")
+            || method.matches_builtin_signature("Ljava/security/SecureRandom;", "nextLong", "()J")
+        {
+            let invocation = invocation?;
+            // cite: libcore Random.java#nextLong, next
+            let value = self.random_next_unbounded_long(invocation).ok()??;
+
+            return Some(DexExecutionResult::Value(DexValue::Long(value)));
+        }
+
         if method.matches_builtin_signature("Ljava/util/Random;", "nextFloat", "()F")
             || method.matches_builtin_signature("Ljava/security/SecureRandom;", "nextFloat", "()F")
         {

@@ -6297,6 +6297,34 @@ impl DexProgram {
         Ok(Some(java_random_next_bits(seed, 32)))
     }
 
+    // cite: libcore Random.java#nextLong, next
+    pub(super) fn random_next_unbounded_long<A: MethodIntrinsicArguments + ?Sized>(
+        &self,
+        invocation: &A,
+    ) -> Result<Option<i64>> {
+        if invocation.argument_count() != 1 {
+            return Ok(None);
+        }
+
+        let Some(receiver) = invocation.argument_value(0)? else {
+            return Ok(None);
+        };
+        if !dex_value_is_object_like(&receiver) {
+            return Ok(None);
+        }
+
+        let random_key = map_identity_key(&receiver);
+        let mut runtime = self.runtime.borrow_mut();
+        let seed = runtime
+            .random_seeds
+            .entry(random_key)
+            .or_insert_with(|| java_random_initial_scramble(0));
+        let high = i64::from(java_random_next_bits(seed, 32));
+        let low = i64::from(java_random_next_bits(seed, 32));
+
+        Ok(Some((high << 32).wrapping_add(low)))
+    }
+
     // cite: libcore Math.java#random, RandomNumberGeneratorHolder
     // cite: libcore Random.java#nextDouble
     pub(super) fn math_random(&self) -> f64 {

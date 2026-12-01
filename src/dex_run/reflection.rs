@@ -836,6 +836,90 @@ impl DexProgram {
         Some(self.allocate_filled_array("[Ljava/lang/reflect/Field;".to_owned(), Vec::new()))
     }
 
+    // cite: libcore Method.java#getParameterTypes
+    pub(super) fn reflect_dex_method_value(&self, method: &DexMethodId) -> Option<DexValue> {
+        let parameter_types = self.allocate_class_array(&method.proto.parameters)?;
+        let parameter_key = map_identity_key(&parameter_types);
+
+        Some(DexValue::Reference(std::rc::Rc::from(format!(
+            "Ljava/lang/reflect/Method;:{}:{}:{parameter_key}",
+            method.class_descriptor, method.name
+        ))))
+    }
+
+    fn class_method_ids(&self, descriptor: &str) -> Vec<std::rc::Rc<DexMethodId>> {
+        let Some(loaded_class) = self.load_class(descriptor) else {
+            return Vec::new();
+        };
+
+        let mut methods = Vec::new();
+        for encoded_method in loaded_class
+            .class_def
+            .direct_methods
+            .iter()
+            .chain(loaded_class.class_def.virtual_methods.iter())
+        {
+            let Ok(method) =
+                self.method_id(loaded_class.dex_file_index, encoded_method.method_index)
+            else {
+                continue;
+            };
+            methods.push(method);
+        }
+
+        methods
+    }
+
+    // cite: art java_lang_Class.cc#Class_getDeclaredMethodsUnchecked
+    pub(super) fn class_get_declared_methods(
+        &self,
+        invocation: &DexInvocation,
+    ) -> Option<DexValue> {
+        let descriptor = class_reference_descriptor(invocation)?;
+
+        let methods = self
+            .class_method_ids(descriptor)
+            .iter()
+            .filter_map(|method| self.reflect_dex_method_value(method))
+            .collect();
+
+        Some(self.allocate_filled_array("[Ljava/lang/reflect/Method;".to_owned(), methods))
+    }
+
+    // cite: libcore Class.java#getMethods
+    pub(super) fn class_get_methods(&self, invocation: &DexInvocation) -> Option<DexValue> {
+        let descriptor = class_reference_descriptor(invocation)?;
+
+        let mut methods = Vec::new();
+        let mut signatures: Vec<(String, String)> = Vec::new();
+        let mut visited: Vec<String> = Vec::new();
+        let mut pending = vec![descriptor.to_owned()];
+        while let Some(current) = pending.pop() {
+            if visited.iter().any(|entry| entry == &current) {
+                continue;
+            }
+            visited.push(current.clone());
+
+            for method in self.class_method_ids(&current) {
+                let signature = (method.name.clone(), method.proto.descriptor());
+                if signatures.contains(&signature) {
+                    continue;
+                }
+                signatures.push(signature);
+                if let Some(value) = self.reflect_dex_method_value(&method) {
+                    methods.push(value);
+                }
+            }
+
+            pending.extend(self.class_interface_descriptors(&current));
+            if let Some(superclass) = self.superclass_descriptor(&current) {
+                pending.push(superclass);
+            }
+        }
+
+        Some(self.allocate_filled_array("[Ljava/lang/reflect/Method;".to_owned(), methods))
+    }
+
     pub(super) fn class_get_declared_field(
         &self,
         invocation: &DexInvocation,
@@ -1206,6 +1290,15 @@ impl DexProgram {
             return Some(self.create_handler_for_looper(looper));
         }
 
+        // cite: frameworks-base ActivityThread.java#currentActivityThread
+        if class_descriptor == "Landroid/app/ActivityThread;"
+            && method_name == "currentActivityThread"
+        {
+            return Some(DexValue::Reference(std::rc::Rc::from(
+                "Landroid/app/ActivityThread;:main",
+            )));
+        }
+
         if class_descriptor == "Ljava/lang/Class;" && method_name == "isRecord" {
             let _target_class = class_reference_descriptor_from_value(&invocation.arguments[1])?;
             let arguments = self.reflect_method_argument_values(&invocation.arguments[2])?;
@@ -1245,8 +1338,9 @@ impl DexProgram {
         }
 
         let (class_descriptor, method_name) = reflect_method_reference(&invocation.arguments[0])?;
-        let return_descriptor =
-            self.reflect_method_return_descriptor(class_descriptor, method_name)?;
+        let return_descriptor = self
+            .reflect_method_return_descriptor(class_descriptor, method_name)
+            .unwrap_or_else(|| "Ljava/lang/Object;".to_owned());
 
         Some(DexValue::Reference(std::rc::Rc::from(format!(
             "Ljava/lang/Class;:{return_descriptor}"

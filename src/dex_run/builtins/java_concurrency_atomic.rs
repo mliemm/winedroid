@@ -100,6 +100,10 @@ impl DexProgram {
             "Ljava/util/concurrent/ScheduledThreadPoolExecutor;",
             "schedule",
             "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
+        ) || method.matches_builtin_signature(
+            "Ljava/util/concurrent/ScheduledExecutorService;",
+            "schedule",
+            "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
         ) {
             let invocation = invocation?;
 
@@ -108,6 +112,10 @@ impl DexProgram {
 
         if method.matches_builtin_signature(
             "Ljava/util/concurrent/ScheduledThreadPoolExecutor;",
+            "scheduleWithFixedDelay",
+            "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
+        ) || method.matches_builtin_signature(
+            "Ljava/util/concurrent/ScheduledExecutorService;",
             "scheduleWithFixedDelay",
             "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
         ) {
@@ -119,6 +127,10 @@ impl DexProgram {
 
         if method.matches_builtin_signature(
             "Ljava/util/concurrent/ScheduledThreadPoolExecutor;",
+            "scheduleAtFixedRate",
+            "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
+        ) || method.matches_builtin_signature(
+            "Ljava/util/concurrent/ScheduledExecutorService;",
             "scheduleAtFixedRate",
             "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
         ) {

@@ -353,8 +353,18 @@ impl DexProgram {
             && method.name == "getDeclaredMethods"
             && method.proto.descriptor_is("()[Ljava/lang/reflect/Method;")
         {
-            let value =
-                self.allocate_filled_array("[Ljava/lang/reflect/Method;".to_owned(), Vec::new());
+            let invocation = invocation?;
+            let value = self.class_get_declared_methods(invocation)?;
+
+            return Some(DexExecutionResult::Value(value));
+        }
+
+        if method.class_descriptor == "Ljava/lang/Class;"
+            && method.name == "getMethods"
+            && method.proto.descriptor_is("()[Ljava/lang/reflect/Method;")
+        {
+            let invocation = invocation?;
+            let value = self.class_get_methods(invocation)?;
 
             return Some(DexExecutionResult::Value(value));
         }

@@ -31,6 +31,24 @@ pub(in crate::dex_run) fn bootstrap_declared_fields(
         "Landroid/content/Context;" => {
             Some(super::bootstrap_context_fields::CONTEXT_DECLARED_FIELDS)
         }
+        // cite: frameworks-base ActivityThread.java#mInitialApplication, mBoundApplication, mSystemContext
+        "Landroid/app/ActivityThread;" => Some(&[
+            BootstrapDeclaredField {
+                name: "mInitialApplication",
+                type_descriptor: "Landroid/app/Application;",
+                access_flags: ACCESS_PACKAGE,
+            },
+            BootstrapDeclaredField {
+                name: "mBoundApplication",
+                type_descriptor: "Landroid/app/ActivityThread$AppBindData;",
+                access_flags: ACCESS_PACKAGE,
+            },
+            BootstrapDeclaredField {
+                name: "mSystemContext",
+                type_descriptor: "Landroid/app/ContextImpl;",
+                access_flags: ACCESS_PACKAGE,
+            },
+        ]),
         "Landroid/content/pm/ApplicationInfo;" => {
             Some(super::bootstrap_application_info_fields::APPLICATION_INFO_DECLARED_FIELDS)
         }

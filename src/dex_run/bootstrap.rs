@@ -13,6 +13,17 @@ pub(super) fn bootstrap_method_return_descriptor(
         ("Ljava/lang/Object;", "equals") => Some("Z"),
         ("Ljava/lang/Object;", "hashCode") => Some("I"),
         ("Ljava/lang/Object;", "toString") => Some("Ljava/lang/String;"),
+        // cite: frameworks-base ActivityThread.java#currentActivityThread, getProcessName
+        ("Landroid/app/ActivityThread;", "currentActivityThread") => {
+            Some("Landroid/app/ActivityThread;")
+        }
+        ("Landroid/app/ActivityThread;", "getProcessName") => Some("Ljava/lang/String;"),
+        ("Landroid/app/ActivityThread;", "getPackageName") => Some("Ljava/lang/String;"),
+        ("Landroid/app/ActivityThread;", "currentPackageName") => Some("Ljava/lang/String;"),
+        ("Landroid/app/ActivityThread;", "currentProcessName") => Some("Ljava/lang/String;"),
+        ("Landroid/app/ActivityThread;", "currentApplication") => Some("Landroid/app/Application;"),
+        ("Landroid/app/ActivityThread;", "getApplication") => Some("Landroid/app/Application;"),
+        ("Landroid/app/ActivityThread;", "getSystemContext") => Some("Landroid/app/ContextImpl;"),
         _ => None,
     }
 }

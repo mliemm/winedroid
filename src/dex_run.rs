@@ -2423,7 +2423,7 @@ impl DexProgram {
             .unwrap_or_else(|| BOOTSTRAP_PROCESS_NAME.to_owned())
     }
 
-    fn application_value(&self) -> DexValue {
+    pub(super) fn application_value(&self) -> DexValue {
         if let Some(application) = self.runtime.borrow().application_instance.clone() {
             return application;
         }

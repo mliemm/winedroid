@@ -1503,6 +1503,18 @@ impl DexProgram {
             && self.value_matches_type(value, "Ljava/util/concurrent/ThreadPoolExecutor;")
     }
 
+    // cite: libcore Executors.java#newScheduledThreadPool
+    pub(in crate::dex_run) fn is_scheduled_executor(&self, value: &DexValue) -> bool {
+        if self.is_thread_pool_executor(value) {
+            return true;
+        }
+
+        match value {
+            DexValue::Reference(reference) => is_executors_factory_reference(reference),
+            _ => false,
+        }
+    }
+
     pub(in crate::dex_run) fn thread_pool_executor_init(
         &self,
         invocation: &DexInvocation,
@@ -1679,7 +1691,7 @@ impl DexProgram {
         else {
             return None;
         };
-        if delay != delay_high || !self.is_thread_pool_executor(executor) {
+        if delay != delay_high || !self.is_scheduled_executor(executor) {
             return None;
         }
         if is_android_null_value(command) || is_android_null_value(unit) {
@@ -1730,7 +1742,7 @@ impl DexProgram {
         if initial_delay != initial_delay_high || period != period_high {
             return None;
         }
-        if !self.is_thread_pool_executor(executor) {
+        if !self.is_scheduled_executor(executor) {
             return None;
         }
         if is_android_null_value(command) || is_android_null_value(unit) {
@@ -1792,7 +1804,7 @@ impl DexProgram {
         if initial_delay != initial_delay_high || delay != delay_high {
             return None;
         }
-        if !self.is_thread_pool_executor(executor) {
+        if !self.is_scheduled_executor(executor) {
             return None;
         }
         if is_android_null_value(command) || is_android_null_value(unit) {
@@ -2763,5 +2775,6 @@ fn is_executors_factory_reference(reference: &str) -> bool {
         "Ljava/util/concurrent/ExecutorService;.single"
             | "Ljava/util/concurrent/ExecutorService;.cached"
             | "Ljava/util/concurrent/ScheduledExecutorService;.single"
+            | "Ljava/util/concurrent/ScheduledExecutorService;.pool"
     ) || reference.starts_with("Ljava/util/concurrent/ExecutorService;.fixed/")
 }
