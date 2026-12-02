@@ -39,7 +39,7 @@ See the individual reports for what works and what doesn't, and the
 | Host | Desktop build | Android native `.so` | Cranelift JIT |
 | --- | --- | --- | --- |
 | macOS on Apple silicon (aarch64) | Supported | Implemented | Yes |
-| Windows on x86_64 | Supported | Not implemented | Yes |
+| Windows on x86_64 | Supported | Partial ARM64 ELF and JNI | Yes |
 | Browser (wasm32-unknown-emscripten) | Not applicable | Not available | No |
 
 The desktop build targets macOS on Apple silicon and Windows on x86_64. Linux is
@@ -48,12 +48,10 @@ the `not(any(target_os = "macos", windows))` fallback in
 `src/host_system/unsupported.rs` records a missing primitive for every host
 system call.
 
-Android native libraries are implemented only for aarch64 macOS. The whole
-`src/native` layer is gated on `all(target_arch = "aarch64", target_os = "macos")`
-in `src/native/mod.rs`, and `src/native_runtime.rs` classifies a Windows host as
-`UnsupportedHostNative`, whose missing primitive is `native backend for this host
-platform`. An APK that reaches native code on Windows reports that primitive
-instead of running the library.
+Apple silicon uses the native loader and Bionic bridge in `src/native`.
+Windows x86_64 uses the interpreter in `src/arm64` for installed ARM64 libraries.
+The Windows path supports basic ELF loading and JNI registration and reports
+missing primitives for unsupported imports, system calls, and JNI operations.
 
 ## Run locally
 

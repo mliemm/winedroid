@@ -38,7 +38,10 @@ impl DexProgram {
                 "Expecting an absolute path of the library: {filename}"
             ))));
         }
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[cfg(any(
+            all(target_arch = "aarch64", target_os = "macos"),
+            all(target_arch = "x86_64", windows)
+        ))]
         if let Some(package) = self.package_name.as_deref() {
             if let Some(soname) = crate::guest_app_paths::native_library_name(package, filename) {
                 if let Some(result) = self.load_jni_library(soname) {
@@ -46,7 +49,10 @@ impl DexProgram {
                 }
             }
         }
-        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_os = "macos"),
+            all(target_arch = "x86_64", windows)
+        )))]
         let unavailable = {
             let primitive = "native library loader";
             crate::missing::record(
@@ -59,7 +65,10 @@ impl DexProgram {
                 "dlopen failed: native library loading is not implemented on this host\nnext missing primitive: {primitive}"
             )
         };
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[cfg(any(
+            all(target_arch = "aarch64", target_os = "macos"),
+            all(target_arch = "x86_64", windows)
+        ))]
         let unavailable = format!("dlopen failed: library \"{filename}\" not found");
         Ok(Some(self.throw_library_error(unavailable)))
     }
@@ -103,8 +112,18 @@ impl DexProgram {
             )));
         }
 
+        #[cfg(all(target_arch = "x86_64", windows))]
+        if library_name.contains(['\\', ':', '\0']) {
+            return Ok(Some(self.throw_library_error(format!(
+                "Invalid library name: {library_name}"
+            ))));
+        }
+
         let soname = map_library_name(library_name);
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[cfg(any(
+            all(target_arch = "aarch64", target_os = "macos"),
+            all(target_arch = "x86_64", windows)
+        ))]
         if let Some(result) = self.load_jni_library(&soname) {
             return self.native_load_result(&soname, result).map(Some);
         }
@@ -127,7 +146,10 @@ impl DexProgram {
         )
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(any(
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", windows)
+    ))]
     pub(in crate::dex_run) fn native_load_result(
         &self,
         soname: &str,

@@ -365,7 +365,7 @@ fn get_env(context: &mut CallContext) {
     if !env::frame_is_active() && !is_attached() {
         write_value(output, 0usize);
         context.ret_i32(JNI_EDETACHED);
-    } else if !env::valid_version(version) && version != JNI_VERSION_1_1 {
+    } else if !valid_version(version) && version != JNI_VERSION_1_1 {
         context.ret_i32(JNI_EVERSION);
     } else {
         write_value(output, env::env_pointer());
@@ -399,7 +399,7 @@ fn attach_current_thread(context: &mut CallContext) {
     let (name, group) = if arguments == 0 {
         (None, 0)
     } else {
-        if !env::valid_version(read_value::<i32>(arguments)) {
+        if !valid_version(read_value::<i32>(arguments)) {
             context.ret_i32(JNI_EVERSION);
             return;
         }

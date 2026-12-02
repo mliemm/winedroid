@@ -53,10 +53,22 @@ mod java_primitives;
 mod java_regex_engine;
 mod java_serialization;
 mod java_text;
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_os = "macos"),
+    all(target_arch = "x86_64", windows)
+))]
+#[cfg_attr(
+    all(target_arch = "x86_64", windows),
+    path = "dex_run/jni_translated.rs"
+)]
 mod jni;
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 mod jni_absent;
+#[cfg(any(
+    all(target_arch = "aarch64", target_os = "macos"),
+    all(target_arch = "x86_64", windows)
+))]
+mod jni_common;
 mod method_filters;
 mod missing_support;
 mod model;
@@ -93,7 +105,10 @@ use vm::*;
 const MAX_INVOCATION_DEPTH: usize = 512;
 const DEX_ACC_STATIC: u32 = 0x0008;
 const DEX_ACC_VOLATILE: u32 = 0x0040;
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_os = "macos"),
+    all(target_arch = "x86_64", windows)
+))]
 const DEX_ACC_NATIVE: u32 = 0x0100;
 const DEX_ACC_SYNCHRONIZED: u32 = 0x0020;
 const JAVA_ACC_PUBLIC: u32 = 0x0001;
@@ -473,6 +488,8 @@ struct DexProgram {
     sqlite_sessions: RefCell<HashMap<SqliteSessionKey, RuntimeSqliteSession>>,
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     jni: jni::JniState,
+    #[cfg(all(target_arch = "x86_64", windows))]
+    jni: RefCell<jni::JniState>,
     #[cfg(all(feature = "jit", not(target_family = "wasm")))]
     jit_cache: RefCell<crate::jit::JitCache>,
 }
@@ -732,8 +749,11 @@ impl DexProgram {
             runtime: RefCell::new(DexRuntimeState::new()),
             sqlite_guest_database_paths: RefCell::new(HashMap::new()),
             sqlite_sessions: RefCell::new(HashMap::new()),
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            jni: jni::JniState::default(),
+            #[cfg(any(
+                all(target_arch = "aarch64", target_os = "macos"),
+                all(target_arch = "x86_64", windows)
+            ))]
+            jni: Default::default(),
         };
 
         program.apply_configured_frame_interval();
@@ -2273,7 +2293,10 @@ impl DexProgram {
                 }
             }
 
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            #[cfg(any(
+                all(target_arch = "aarch64", target_os = "macos"),
+                all(target_arch = "x86_64", windows)
+            ))]
             if resolved.encoded_method.access_flags & DEX_ACC_NATIVE != 0 {
                 return self.execute_registered_native(
                     resolved,
@@ -2402,7 +2425,10 @@ impl DexProgram {
             )));
         }
         if resolved.encoded_method.code_offset == 0 {
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            #[cfg(any(
+                all(target_arch = "aarch64", target_os = "macos"),
+                all(target_arch = "x86_64", windows)
+            ))]
             if resolved.encoded_method.access_flags & DEX_ACC_NATIVE != 0 {
                 let arguments = (0..invocation.argument_count())
                     .map(|index| {

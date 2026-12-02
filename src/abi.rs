@@ -131,6 +131,12 @@ impl HostPlatform {
                 GuestAbi::X86,
                 GuestAbi::X86_64,
             ],
+            HostArch::X86_64 if self.os == HostOs::Windows => vec![
+                GuestAbi::Arm64V8a,
+                GuestAbi::X86_64,
+                GuestAbi::X86,
+                GuestAbi::ArmeabiV7a,
+            ],
             HostArch::X86_64 => vec![
                 GuestAbi::X86_64,
                 GuestAbi::X86,

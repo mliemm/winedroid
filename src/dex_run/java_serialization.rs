@@ -119,7 +119,7 @@ pub(super) fn modified_utf8(text: &str) -> Vec<u8> {
 }
 
 // cite: libcore DataInputStream.java#readUTF
-fn decode_modified_utf8(bytes: &[u8]) -> Option<String> {
+pub(super) fn decode_modified_utf8(bytes: &[u8]) -> Option<String> {
     let mut units = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {

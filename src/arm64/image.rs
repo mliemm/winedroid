@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 
 use crate::arm64::memory::{AddressSpace, MapError, Permissions};
@@ -7,6 +8,9 @@ use crate::elf::{ElfClass, ElfEndian, ElfLoadInventory, ElfMachine};
 const ELF_CLASS_OFFSET: usize = 4;
 const ELFCLASS64: u8 = 2;
 const PT_LOAD: u32 = 1;
+// cite: bionic elf_common.h#PT_DYNAMIC
+#[cfg(all(target_arch = "x86_64", windows))]
+const PT_DYNAMIC: u32 = 2;
 const PT_TLS: u32 = 7;
 const SHN_UNDEF: u16 = 0;
 const SHN_ABS: u16 = 0xfff1;
@@ -154,6 +158,7 @@ struct SymbolTable<'a> {
     strtab: Option<u64>,
     strtab_size: u64,
     entry_size: u64,
+    remaining_name_bytes: Cell<usize>,
 }
 
 impl SymbolTable<'_> {
@@ -195,12 +200,48 @@ impl SymbolTable<'_> {
         let bytes = &table[name_offset as usize..];
         let length = bytes
             .iter()
+            .take(self.remaining_name_bytes.get())
             .position(|&byte| byte == 0)
-            .ok_or(LoadError::Malformed("symbol name is not terminated"))?;
+            .ok_or(LoadError::Malformed(
+                "symbol name is unterminated or exceeds the name budget",
+            ))?;
+        self.remaining_name_bytes
+            .set(self.remaining_name_bytes.get() - length - 1);
         std::str::from_utf8(&bytes[..length])
             .map(str::to_owned)
             .map_err(|_| LoadError::Malformed("symbol name is not UTF-8"))
     }
+}
+
+#[cfg(all(target_arch = "x86_64", windows))]
+pub(super) fn validate_image_bounds(data: &[u8], span: u64, budget: u64) -> Result<(), LoadError> {
+    if data.get(4..6) != Some(&[ELFCLASS64, 1]) || !crate::elf::has_magic(data) {
+        return Err(LoadError::UnsupportedClass);
+    }
+    if read_u16(data, 56)? > 128 {
+        return Err(LoadError::Malformed("too many program headers"));
+    }
+    let mut remaining = budget;
+    for header in program_headers(data)? {
+        if header.program_type == PT_DYNAMIC && header.file_size > 16 * 1024 {
+            return Err(LoadError::Malformed("PT_DYNAMIC exceeds the size limit"));
+        }
+        if header.program_type != PT_LOAD {
+            continue;
+        }
+        file_range(data, header.offset, header.file_size)?;
+        if header
+            .virtual_address
+            .checked_add(header.memory_size)
+            .is_none_or(|end| end > span)
+        {
+            return Err(LoadError::Malformed("PT_LOAD exceeds image address space"));
+        }
+        remaining = remaining
+            .checked_sub(header.memory_size)
+            .ok_or(LoadError::Malformed("PT_LOAD exceeds mapped memory budget"))?;
+    }
+    Ok(())
 }
 
 pub fn load_image(
@@ -229,6 +270,7 @@ pub fn load_image(
             .symbols
             .symtab_entry_size
             .unwrap_or(SYMBOL_ENTRY_SIZE),
+        remaining_name_bytes: Cell::new(data.len().saturating_mul(4)),
     };
 
     let mut relocations = Vec::new();

@@ -216,7 +216,13 @@ pub fn parse_load_inventory(data: &[u8]) -> Result<ElfLoadInventory> {
     reject_uninventoried_relocations(entries)?;
 
     let soname = match value(DT_SONAME) {
-        Some(offset) => Some(dynamic_string(data, section.as_ref(), offset, "DT_SONAME")?),
+        Some(offset) => Some(dynamic_string(
+            data,
+            section.as_ref(),
+            offset,
+            "DT_SONAME",
+            data.len(),
+        )?),
         None => None,
     };
 
@@ -482,18 +488,22 @@ fn read_needed_libraries(
     }
 
     let mut libraries = Vec::new();
+    let mut remaining_name_bytes = data.len();
 
     for entry in &section.entries {
         if entry.tag != DT_NEEDED {
             continue;
         }
 
-        libraries.push(dynamic_string(
+        let name = dynamic_string(
             data,
             Some(&section),
             entry.value,
             "DT_NEEDED",
-        )?);
+            remaining_name_bytes,
+        )?;
+        remaining_name_bytes -= name.len() + 1;
+        libraries.push(name);
     }
 
     libraries.sort();
@@ -551,6 +561,7 @@ fn dynamic_string(
     section: Option<&DynamicSection>,
     offset: u64,
     label: &str,
+    budget: usize,
 ) -> Result<String> {
     let Some(strtab) = section.and_then(|section| section.strtab.as_ref()) else {
         return Err(WinedroidError::new(format!(
@@ -578,11 +589,15 @@ fn dynamic_string(
             "{label} string range is outside the dynamic string table"
         ))
     })?;
-    let length = bytes.iter().position(|&byte| byte == 0).ok_or_else(|| {
-        WinedroidError::new(format!(
-            "{label} string is not null-terminated inside the dynamic string table"
-        ))
-    })?;
+    let length = bytes
+        .iter()
+        .take(budget)
+        .position(|&byte| byte == 0)
+        .ok_or_else(|| {
+            WinedroidError::new(format!(
+                "{label} string is unterminated or exceeds the dynamic name budget"
+            ))
+        })?;
 
     std::str::from_utf8(&bytes[..length])
         .map(str::to_owned)
@@ -983,7 +998,7 @@ fn read_gnu_hash_symbol_count(
         .ok_or_else(|| WinedroidError::new("DT_GNU_HASH bucket table size overflow"))?;
     require_range(data, buckets_offset, bucket_bytes, "DT_GNU_HASH buckets")?;
     let chain_offset = buckets_offset + bucket_bytes;
-    let mut count = u64::from(symbol_offset);
+    let mut last_bucket = None;
 
     for index in 0..bucket_count {
         let bucket = read_u32(data, buckets_offset + index * 4, header.endian)?;
@@ -998,28 +1013,27 @@ fn read_gnu_hash_symbol_count(
             ));
         }
 
-        let mut symbol = u64::from(bucket);
-
-        loop {
-            let chain_index = symbol - u64::from(symbol_offset);
-            let chain_index = usize_from_u64(chain_index, "DT_GNU_HASH chain index")?;
-            let entry_offset = chain_index
-                .checked_mul(4)
-                .and_then(|bytes| chain_offset.checked_add(bytes))
-                .ok_or_else(|| WinedroidError::new("DT_GNU_HASH chain offset overflow"))?;
-            let hash = read_u32(data, entry_offset, header.endian)?;
-
-            if hash & 1 != 0 {
-                break;
-            }
-
-            symbol += 1;
-        }
-
-        count = count.max(symbol + 1);
+        last_bucket = Some(last_bucket.map_or(bucket, |last: u32| last.max(bucket)));
     }
 
-    Ok(count)
+    let Some(last_bucket) = last_bucket else {
+        return Ok(u64::from(symbol_offset));
+    };
+    let mut symbol = u64::from(last_bucket);
+    // cite: bionic linker_soinfo.cpp#gnu_lookup
+    loop {
+        let chain_index = symbol - u64::from(symbol_offset);
+        let chain_index = usize_from_u64(chain_index, "DT_GNU_HASH chain index")?;
+        let entry_offset = chain_index
+            .checked_mul(4)
+            .and_then(|bytes| chain_offset.checked_add(bytes))
+            .ok_or_else(|| WinedroidError::new("DT_GNU_HASH chain offset overflow"))?;
+        let hash = read_u32(data, entry_offset, header.endian)?;
+        if hash & 1 != 0 {
+            return Ok(symbol + 1);
+        }
+        symbol += 1;
+    }
 }
 
 fn read_tls(program_headers: &[ProgramHeader]) -> (Option<u64>, Option<u64>) {
@@ -1757,7 +1771,7 @@ mod tests {
     fn inventory_derives_the_symbol_count_from_the_gnu_hash_table() {
         let mut builder = ImageBuilder::new();
         builder.symbols = vec![(0, 0), (1, 0), (1, 0), (0, 0), (1, 0)];
-        builder.gnu_hash = Some((2, 3, vec![3, 0], vec![2, 3]));
+        builder.gnu_hash = Some((2, 2, vec![2, 3], vec![1, 2, 3]));
 
         let inventory = parse_load_inventory(&builder.build()).expect("inventory should parse");
 

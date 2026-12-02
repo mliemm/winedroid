@@ -71,7 +71,7 @@ cargo test --offline -- --quiet || fail "test suite did not pass"
 echo "validate: ARM64 decoder coverage over the libwmmt text section"
 ARM64_FIXTURE="${WINEDROID_ARM64_FIXTURE:-$HOME/winedroid-fixtures/lib/arm64-v8a/libwmmt.so}"
 if [ -f "$ARM64_FIXTURE" ]; then
-  WINEDROID_ARM64_FIXTURE="$ARM64_FIXTURE" cargo test --offline --lib -- --nocapture decodes_at_least_98_percent \
+  WINEDROID_ARM64_FIXTURE="$ARM64_FIXTURE" cargo test --offline --lib -- --exact --nocapture arm64::tests::decodes_every_word_of_the_libwmmt_text_section \
     || fail "ARM64 decoder coverage sweep failed"
 else
   echo "validate: SKIPPED ARM64 decoder coverage sweep, no fixture at $ARM64_FIXTURE (set WINEDROID_ARM64_FIXTURE)" >&2

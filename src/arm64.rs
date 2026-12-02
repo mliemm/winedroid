@@ -3,6 +3,8 @@ pub mod decode;
 pub mod execute;
 pub mod image;
 pub mod memory;
+#[cfg(all(target_arch = "x86_64", windows))]
+pub mod process;
 pub mod regs;
 pub mod syscall;
 

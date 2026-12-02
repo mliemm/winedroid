@@ -4163,6 +4163,7 @@ fn bionic_dlopen_missing_library_throws_unsatisfied_link_error_catchable_as_link
     std::fs::remove_dir_all(app_dir).ok();
 }
 
+#[cfg(not(all(target_arch = "x86_64", windows)))]
 #[test]
 fn art_load_native_library_present_but_unloadable_is_missing_primitive_not_success() {
     // cite: art java_vm_ext.cc#LoadNativeLibrary
@@ -4172,6 +4173,16 @@ fn art_load_native_library_present_but_unloadable_is_missing_primitive_not_succe
         load_library(&program, DexValue::String(std::rc::Rc::from("x"))),
         None
     );
+    std::fs::remove_dir_all(app_dir).ok();
+}
+
+#[cfg(all(target_arch = "x86_64", windows))]
+#[test]
+fn art_load_native_library_rejects_a_present_malformed_elf() {
+    // cite: art java_vm_ext.cc#LoadNativeLibrary
+    let (program, app_dir) = load_library_program("invalid-elf", &["libx.so"]);
+    let exception = thrown_exception(load_library(&program, DexValue::String("x".into())));
+    assert!(program.value_matches_type(&exception, "Ljava/lang/UnsatisfiedLinkError;"));
     std::fs::remove_dir_all(app_dir).ok();
 }
 

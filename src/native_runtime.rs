@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::abi::{self, AbiInventory, GuestAbi, HostOs, HostPlatform};
+use crate::abi::{self, AbiInventory, GuestAbi, HostArch, HostOs, HostPlatform};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeRuntimePlan {
@@ -38,6 +38,13 @@ impl NativeRuntimePlan {
     pub fn execution_strategy(&self) -> NativeExecutionStrategy {
         match self.branch {
             NativeBackendBranch::NotRequired => NativeExecutionStrategy::NotRequired,
+            NativeBackendBranch::CpuTranslationBionic
+                if self.host.os == HostOs::Windows
+                    && self.host.arch == HostArch::X86_64
+                    && self.selected_guest_abi == Some(GuestAbi::Arm64V8a) =>
+            {
+                NativeExecutionStrategy::TranslatedArm64
+            }
             branch => NativeExecutionStrategy::UnsupportedUntilNativeCode {
                 branch,
                 missing_primitive: branch.missing_primitive(),
@@ -89,6 +96,7 @@ pub enum NativeBackendBranch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeExecutionStrategy {
     NotRequired,
+    TranslatedArm64,
     UnsupportedUntilNativeCode {
         branch: NativeBackendBranch,
         missing_primitive: &'static str,
@@ -99,6 +107,9 @@ impl NativeExecutionStrategy {
     pub fn status(self) -> String {
         match self {
             Self::NotRequired => "not required".to_owned(),
+            Self::TranslatedArm64 => {
+                "ARM64 interpreter with partial Android ELF and JNI support".to_owned()
+            }
             Self::UnsupportedUntilNativeCode {
                 missing_primitive, ..
             } => format!(

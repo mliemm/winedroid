@@ -105,11 +105,10 @@ boundary is expressed in cfg gates, not in a runtime switch.
 - `src/host_window.rs` selects `desktop` (winit plus softbuffer) for every
   non-Emscripten target and `emscripten` for the browser. `WINEDROID_HEADLESS=1`
   bypasses both with `headless`.
-- `src/native/mod.rs` gates the entire native layer on
-  `all(target_arch = "aarch64", target_os = "macos")`. There is no fallback
-  module, so a Windows build has no ELF loader, no Bionic runtime, and no JNI
-  bridge. `src/native_runtime.rs` reports that as `UnsupportedHostNative` with
-  the missing primitive `native backend for this host platform`.
+- `src/native/mod.rs` gates the direct native backend on Apple silicon.
+  Windows x86_64 loads installed ARM64 images into an interpreted address space
+  in `src/arm64/process.rs`. Its guest JNI tables dispatch through
+  `src/dex_run/jni_translated.rs` to the DEX runtime.
 - The Cranelift JIT is gated on `feature = "jit"` and
   `not(target_family = "wasm")`, so both desktop hosts get it and the browser
   does not.
@@ -149,8 +148,9 @@ best-effort mode; strict validation must reject that missing behavior.
   branches to make one APK look correct.
 - Native execution is either a real JNI/ELF/Bionic strategy or explicitly
   unsupported until native code is reached. Do not silently treat native code as
-  successful. Only aarch64 macOS has a native backend today; every other host
-  reports `native backend for this host platform`.
+  successful. macOS uses direct execution on Apple silicon. Windows x86_64
+  interprets ARM64 and reports gaps when an image or call needs a primitive
+  the backend has yet to implement.
 
 Current refactor pressure
 -------------------------

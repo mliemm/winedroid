@@ -317,10 +317,14 @@ impl<'a> Interpreter<'a> {
     fn single_transfer(
         &mut self,
         size: u8,
+        vector: bool,
         load: bool,
         rt: u8,
         address: u64,
     ) -> Result<(), StopReason> {
+        if vector {
+            return self.simd_transfer(size, load, rt, address);
+        }
         // cite: armarm LDRSB_imm#SignExtend
         // cite: armarm LDRSH_imm#SignExtend
         // cite: armarm LDRSW_imm#SignExtend
@@ -356,6 +360,40 @@ impl<'a> Interpreter<'a> {
                 self.registers.write(rt, value);
                 Ok(())
             }
+        }
+    }
+
+    fn simd_transfer(
+        &mut self,
+        size: u8,
+        load: bool,
+        rt: u8,
+        address: u64,
+    ) -> Result<(), StopReason> {
+        // cite: armarm LDR_imm_fpsimd#V
+        // cite: armarm STR_imm_fpsimd#Mem
+        // cite: armarm LDR_reg_fpsimd#V
+        // cite: armarm STR_reg_fpsimd#Mem
+        // cite: armarm LDUR_fpsimd#V
+        // cite: armarm STUR_fpsimd#Mem
+        if load {
+            let bits = if size == 4 {
+                self.memory
+                    .read_u128(address)
+                    .map_err(|fault| self.fault(fault))?
+            } else {
+                u128::from(self.load(address, size)?)
+            };
+            self.registers.write_vector(rt, bits);
+            return Ok(());
+        }
+        let bits = self.registers.read_vector(rt);
+        if size == 4 {
+            self.memory
+                .write_u128(address, bits)
+                .map_err(|fault| self.fault(fault))
+        } else {
+            self.store(address, size, bits as u64)
         }
     }
 
@@ -1449,11 +1487,8 @@ impl<'a> Interpreter<'a> {
                 rn,
                 offset,
             } => {
-                if vector {
-                    return Err(self.unsupported("AArch64 SIMD load/store", "vector LDR/STR"));
-                }
                 let address = self.registers.read_sp(rn).wrapping_add(offset);
-                self.single_transfer(size, load, rt, address)?;
+                self.single_transfer(size, vector, load, rt, address)?;
             }
             Instruction::LoadStoreUnscaled {
                 size,
@@ -1464,11 +1499,8 @@ impl<'a> Interpreter<'a> {
                 offset,
                 mode,
             } => {
-                if vector {
-                    return Err(self.unsupported("AArch64 SIMD load/store", "vector LDUR/STUR"));
-                }
                 let (address, writeback) = self.indexed_address(rn, offset, mode);
-                self.single_transfer(size, load, rt, address)?;
+                self.single_transfer(size, vector, load, rt, address)?;
                 if let Some(value) = writeback {
                     self.registers.write_sp(rn, value);
                 }
@@ -1483,13 +1515,9 @@ impl<'a> Interpreter<'a> {
                 extend,
                 amount,
             } => {
-                if vector {
-                    return Err(self
-                        .unsupported("AArch64 SIMD load/store", "vector register offset LDR/STR"));
-                }
                 let index = extend.apply(self.registers.read(rm)) << (amount & 63);
                 let address = self.registers.read_sp(rn).wrapping_add(index);
-                self.single_transfer(size, load, rt, address)?;
+                self.single_transfer(size, vector, load, rt, address)?;
             }
             Instruction::LoadStorePair {
                 size,
@@ -3188,19 +3216,21 @@ mod tests {
     #[test]
     fn simd_and_brk_stop_as_unsupported_from_the_missing_primitive_policy() {
         with(|it| {
-            let vector = Instruction::LoadStoreUnsignedOffset {
+            let vector = Instruction::LoadStorePair {
                 size: 3,
                 vector: true,
                 load: true,
                 rt: 0,
+                rt2: 2,
                 rn: 1,
                 offset: 0,
+                mode: IndexMode::Offset,
             };
             assert_eq!(
-                run(it, 0xfd40_0020, vector),
+                run(it, 0x6d40_0820, vector),
                 Err(StopReason::UnsupportedInstruction {
                     pc: TEXT,
-                    word: 0xfd40_0020
+                    word: 0x6d40_0820
                 })
             );
             let brk = Instruction::Exception {

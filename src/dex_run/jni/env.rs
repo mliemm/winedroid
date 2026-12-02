@@ -226,11 +226,6 @@ pub(super) fn with_active_frame<T>(operation: impl FnOnce(&Frame<'_>) -> T) -> O
     Some(operation(unsafe { &*address.cast::<Frame<'_>>() }))
 }
 
-pub(super) fn valid_version(version: i32) -> bool {
-    // cite: art java_vm_ext.cc#IsBadJniVersion
-    matches!(version, 0x10002 | 0x10004 | JNI_VERSION_1_6)
-}
-
 pub(super) fn env_pointer() -> usize {
     ENV.with(|env| std::ptr::from_ref(env) as usize)
 }

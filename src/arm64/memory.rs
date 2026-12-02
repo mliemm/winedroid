@@ -171,6 +171,11 @@ impl AddressSpace {
         &self.regions
     }
 
+    #[cfg(all(target_arch = "x86_64", windows))]
+    pub(super) fn append_image(&mut self, mut image: Self) {
+        self.regions.append(&mut image.regions);
+    }
+
     pub fn map(
         &mut self,
         base: u64,
